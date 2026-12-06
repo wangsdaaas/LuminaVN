@@ -490,7 +490,7 @@ new_mus_block = '''        Mix_VolumeMusic( music_volume * MIX_MAX_VOLUME / 100 
             return SOUND_MUSIC;
         }
         if (music_info) {
-            utils::printError("Mix_PlayMusic failed \"%s\": %s\\n", filename, Mix_GetError());
+            utils::printError("Mix_PlayMusic failed [%s]: %s\\n", filename, Mix_GetError());
         }'''
 if old_mus_block in snd:
     snd = snd.replace(old_mus_block, new_mus_block, 1)
