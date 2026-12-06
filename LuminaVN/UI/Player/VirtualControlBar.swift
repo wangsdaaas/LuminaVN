@@ -12,6 +12,7 @@ struct VirtualControlBar: View {
     let onOpenSave: () -> Void
     let onOpenLoad: () -> Void
     let onRotate: () -> Void
+    let onOpenDiagnostics: () -> Void
     let onExit: () -> Void
 
     var body: some View {
@@ -26,6 +27,7 @@ struct VirtualControlBar: View {
                 controlButton(title: "存档", icon: "square.and.arrow.down", active: false, action: onOpenSave)
                 controlButton(title: "读档", icon: "folder", active: false, action: onOpenLoad)
                 controlButton(title: "旋转", icon: "rotate.right", active: false, action: onRotate)
+                controlButton(title: "诊断", icon: "wrench.and.screwdriver", active: false, action: onOpenDiagnostics)
                 controlButton(title: "退出", icon: "rectangle.portrait.and.arrow.right", active: false, action: onExit)
             }
             .padding(.horizontal, 10)

@@ -1,6 +1,6 @@
 import Foundation
 
-/// Reads ONScripter NSA (v1 / v2) and SAR archives.
+/// Reads ONScripter NSA (v1 / v2) and SAR archives with multi-encoding & basename lookup support.
 final class NSAArchive: VNArchive {
     enum CompressionType: UInt8 {
         case none = 0
@@ -10,7 +10,6 @@ final class NSAArchive: VNArchive {
     }
 
     private struct Entry {
-        let normalizedPath: String
         let compression: CompressionType
         let offset: UInt64
         let length: Int
@@ -20,6 +19,7 @@ final class NSAArchive: VNArchive {
     let sourceURL: URL
     private let fileHandle: FileHandle
     private var entries: [String: Entry] = [:]
+    private var basenameIndex: [String: String] = [:]
     private let lock = NSLock()
 
     var allNormalizedPaths: [String] {
@@ -46,19 +46,31 @@ final class NSAArchive: VNArchive {
         lock.lock()
         defer { lock.unlock() }
 
-        guard let entry = entries[normalizedPath] else { return nil }
+        let entry: Entry?
+        if let exact = entries[normalizedPath] {
+            entry = exact
+        } else {
+            let base = (normalizedPath as NSString).lastPathComponent
+            if let key = basenameIndex[base] {
+                entry = entries[key]
+            } else {
+                entry = nil
+            }
+        }
+        guard let found = entry else { return nil }
+
         do {
-            try fileHandle.seek(toOffset: entry.offset)
-            guard let raw = try fileHandle.read(upToCount: entry.length) else {
+            try fileHandle.seek(toOffset: found.offset)
+            guard let raw = try fileHandle.read(upToCount: found.length) else {
                 return nil
             }
-            switch entry.compression {
+            switch found.compression {
             case .none:
                 return raw
             case .spb:
                 return SPBLZSSDecoder.decodeSPBToBMP(raw) ?? raw
             case .lzss:
-                return SPBLZSSDecoder.decodeLZSS(raw, expectedSize: entry.originalLength)
+                return SPBLZSSDecoder.decodeLZSS(raw, expectedSize: found.originalLength)
             case .nbz:
                 return SPBLZSSDecoder.decodeNBZ(raw) ?? raw
             }
@@ -75,7 +87,7 @@ final class NSAArchive: VNArchive {
             }
 
             var headerStart: UInt64 = 0
-            // Detect NSA v2 (first two bytes are 0x0000 followed by 2-byte count + 4-byte offset)
+            // Detect NSA enhanced header (first two bytes are 0x0000 followed by 2-byte count + 4-byte offset)
             if !isSAR && prefix[0] == 0 && prefix[1] == 0 && prefix.count >= 8 {
                 headerStart = 2
             }
@@ -86,7 +98,7 @@ final class NSAArchive: VNArchive {
             }
             let fileCount = Int(UInt16(meta[0]) << 8 | UInt16(meta[1]))
             let dataOffset = UInt64(readU32BE(meta, 2)) + headerStart
-            guard fileCount > 0, dataOffset < 64 * 1024 * 1024 else {
+            guard fileCount > 0, dataOffset > headerStart + 6, dataOffset < 64 * 1024 * 1024 else {
                 return false
             }
 
@@ -104,17 +116,15 @@ final class NSAArchive: VNArchive {
                     end += 1
                 }
                 let nameData = indexData.subdata(in: pos..<end)
-                let rawName = EncodingHelper.decodeFilename(nameData, isUTF8Flag: false)
                 pos = end + 1
 
+                let entry: Entry
                 if isSAR {
                     guard pos + 8 <= indexData.count else { break }
                     let relOff = UInt64(readU32BE(indexData, pos))
                     let len = Int(readU32BE(indexData, pos + 4))
                     pos += 8
-                    let norm = VNPathNormalizer.normalize(rawName)
-                    entries[norm] = Entry(
-                        normalizedPath: norm,
+                    entry = Entry(
                         compression: .none,
                         offset: dataOffset + relOff,
                         length: len,
@@ -127,16 +137,24 @@ final class NSAArchive: VNArchive {
                     let len = Int(readU32BE(indexData, pos + 5))
                     let origLen = Int(readU32BE(indexData, pos + 9))
                     pos += 13
-
                     let comp = CompressionType(rawValue: compByte) ?? .none
-                    let norm = VNPathNormalizer.normalize(rawName)
-                    entries[norm] = Entry(
-                        normalizedPath: norm,
+                    entry = Entry(
                         compression: comp,
                         offset: dataOffset + relOff,
                         length: len,
                         originalLength: origLen
                     )
+                }
+
+                for rawName in EncodingHelper.allDecodedFilenameVariants(nameData) {
+                    let norm = VNPathNormalizer.normalize(rawName)
+                    if !norm.isEmpty {
+                        entries[norm] = entry
+                        let base = (norm as NSString).lastPathComponent
+                        if basenameIndex[base] == nil {
+                            basenameIndex[base] = norm
+                        }
+                    }
                 }
             }
             return !entries.isEmpty

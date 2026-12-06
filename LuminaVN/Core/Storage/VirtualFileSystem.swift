@@ -1,12 +1,13 @@
 import Foundation
 
 /// Unified Virtual File System for visual novel runtimes.
-/// Resolves loose files first (case-insensitive), then mounted archives (patch*.xp3 > data.xp3 / arc*.nsa > arc.sar).
+/// Resolves loose files first (case-insensitive), then mounted archives (patch*.xp3 > data.xp3 / 00.ns2 / arc*.nsa / arc.sar).
 final class VirtualFileSystem {
     let rootURL: URL
     private var looseFiles: [String: URL] = [:]
     private var looseBasenameIndex: [String: URL] = [:]
     private var archives: [VNArchive] = []
+    private var extraSearchPrefixes: [String] = []
 
     init(rootURL: URL) {
         self.rootURL = rootURL
@@ -14,8 +15,21 @@ final class VirtualFileSystem {
         mountArchives()
     }
 
-    var mountedArchiveNames: [String] {
-        archives.map { $0.sourceURL.lastPathComponent }
+    var mountedArchiveSummary: [String] {
+        archives.map { "\($0.sourceURL.lastPathComponent) (\($0.allNormalizedPaths.count) entries)" }
+    }
+
+    var looseFileCount: Int {
+        looseFiles.count
+    }
+
+    func addSearchPrefix(_ dir: String) {
+        let norm = VNPathNormalizer.normalize(dir)
+        guard !norm.isEmpty else { return }
+        let withSlash = norm.hasSuffix("/") ? norm : (norm + "/")
+        if !extraSearchPrefixes.contains(withSlash) {
+            extraSearchPrefixes.insert(withSlash, at: 0)
+        }
     }
 
     /// Read raw file bytes by relative path (case-insensitive, supports slash/backslash & optional extension probing).
@@ -40,7 +54,7 @@ final class VirtualFileSystem {
             }
         }
 
-        // 2. Archive match (priority order: patch*.xp3 first, then data.xp3, then nsa/sar)
+        // 2. Archive match
         for cand in candidates {
             for archive in archives {
                 if let data = archive.readData(normalizedPath: cand) {
@@ -49,14 +63,14 @@ final class VirtualFileSystem {
             }
         }
 
-        // 3. Common KiriKiri / ONScripter subdirectory search & basename fallback
-        let commonPrefixes = [
+        // 3. Common KiriKiri / ONScripter subdirectory prefixes
+        let commonPrefixes = extraSearchPrefixes + [
             "data/", "scenario/", "data/scenario/",
             "bgimage/", "data/bgimage/",
             "fgimage/", "data/fgimage/",
-            "image/", "data/image/",
-            "bgm/", "data/bgm/",
-            "sound/", "data/sound/",
+            "image/", "data/image/", "img/", "cg/", "bg/", "fg/", "sys/", "system/",
+            "bgm/", "data/bgm/", "music/",
+            "sound/", "data/sound/", "se/",
             "voice/", "data/voice/",
             "assets/"
         ]
@@ -99,15 +113,6 @@ final class VirtualFileSystem {
         return found.sorted()
     }
 
-    func findFirstExisting(_ candidates: [String]) -> (path: String, data: Data)? {
-        for cand in candidates {
-            if let data = readFile(cand) {
-                return (cand, data)
-            }
-        }
-        return nil
-    }
-
     private func scanLooseFiles() {
         let fm = FileManager.default
         guard let enumerator = fm.enumerator(
@@ -135,50 +140,65 @@ final class VirtualFileSystem {
 
     private func mountArchives() {
         var xp3URLs: [URL] = []
+        var ns2URLs: [URL] = []
         var nsaURLs: [URL] = []
         var sarURLs: [URL] = []
 
         for (norm, url) in looseFiles {
             if norm.hasSuffix(".xp3") {
                 xp3URLs.append(url)
-            } else if norm.hasSuffix(".nsa") {
+            } else if norm.hasSuffix(".ns2") {
+                ns2URLs.append(url)
+            } else if norm.hasSuffix(".nsa") || norm.hasSuffix(".ns3") {
                 nsaURLs.append(url)
             } else if norm.hasSuffix(".sar") {
                 sarURLs.append(url)
             }
         }
 
-        // Sort XP3 so patch9 > patch2 > patch > other > data.xp3
+        // XP3: patch9 > patch2 > patch > other > data.xp3
         xp3URLs.sort { a, b in
-            archivePriority(a.lastPathComponent.lowercased()) > archivePriority(b.lastPathComponent.lowercased())
+            xp3Priority(a.lastPathComponent.lowercased()) > xp3Priority(b.lastPathComponent.lowercased())
         }
+        // NS2: 00.ns2, 01.ns2, 02.ns2... (ascending)
+        ns2URLs.sort { $0.lastPathComponent.lowercased() < $1.lastPathComponent.lowercased() }
+        // NSA: arc.nsa, arc1.nsa, arc2.nsa... (ascending)
         nsaURLs.sort { a, b in
-            a.lastPathComponent.lowercased() > b.lastPathComponent.lowercased()
+            nsaSortKey(a.lastPathComponent.lowercased()) < nsaSortKey(b.lastPathComponent.lowercased())
         }
+        sarURLs.sort { $0.lastPathComponent.lowercased() < $1.lastPathComponent.lowercased() }
 
         for url in xp3URLs {
-            if let xp3 = XP3Archive(url: url) {
-                archives.append(xp3)
-            }
+            if let xp3 = XP3Archive(url: url) { archives.append(xp3) }
+        }
+        for url in ns2URLs {
+            if let ns2 = NS2Archive(url: url) { archives.append(ns2) }
         }
         for url in nsaURLs {
             if let nsa = NSAArchive(url: url, isSAR: false) {
                 archives.append(nsa)
+            } else if let ns2 = NS2Archive(url: url) {
+                archives.append(ns2)
             }
         }
         for url in sarURLs {
-            if let sar = NSAArchive(url: url, isSAR: true) {
-                archives.append(sar)
-            }
+            if let sar = NSAArchive(url: url, isSAR: true) { archives.append(sar) }
         }
     }
 
-    private func archivePriority(_ name: String) -> Int {
+    private func xp3Priority(_ name: String) -> Int {
         if name.hasPrefix("patch") {
             let digits = name.filter(\.isNumber)
             return 1000 + (Int(digits) ?? 1)
         }
         if name == "data.xp3" { return 10 }
         return 100
+    }
+
+    private func nsaSortKey(_ name: String) -> (Int, String) {
+        if name == "arc.nsa" { return (0, name) }
+        let digits = name.filter(\.isNumber)
+        if let n = Int(digits) { return (n + 1, name) }
+        return (999, name)
     }
 }

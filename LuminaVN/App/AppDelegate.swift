@@ -31,6 +31,13 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
 
     @MainActor
     static func resetToFlexibleOrientation() {
-        applyOrientation(.auto)
+        if UIDevice.current.userInterfaceIdiom == .phone {
+            applyOrientation(.portrait)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                orientationLock = .allButUpsideDown
+            }
+        } else {
+            applyOrientation(.auto)
+        }
     }
 }

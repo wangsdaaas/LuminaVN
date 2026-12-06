@@ -63,12 +63,12 @@ jobs:
           mkdir -p build/Payload
           cp -R build/LuminaVN.xcarchive/Products/Applications/LuminaVN.app build/Payload/
           cd build
-          zip -qry LuminaVN-1.0.0-ios-unsigned.ipa Payload
-          ls -lh LuminaVN-1.0.0-ios-unsigned.ipa
+          zip -qry LuminaVN-1.1.0-ios-unsigned.ipa Payload
+          ls -lh LuminaVN-1.1.0-ios-unsigned.ipa
 
       - name: Upload Unsigned IPA Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: LuminaVN-1.0.0-ios-unsigned-ipa
-          path: build/LuminaVN-1.0.0-ios-unsigned.ipa
+          name: LuminaVN-1.1.0-ios-unsigned-ipa
+          path: build/LuminaVN-1.1.0-ios-unsigned.ipa
           retention-days: 30

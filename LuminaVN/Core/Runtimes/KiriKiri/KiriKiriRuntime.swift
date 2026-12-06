@@ -152,6 +152,17 @@ final class KiriKiriRuntime: VNRuntimeEngine {
         audio.stopAll()
     }
 
+    func diagnosticsSummary() -> String {
+        [
+            "引擎：KiriKiri / KAG3",
+            "画布分辨率：\(Int(state.virtualWidth))×\(Int(state.virtualHeight))",
+            "当前脚本：\(currentStorage) (Token \(pc))",
+            "松散文件数：\(vfs.looseFileCount)",
+            "已挂载封包：\(vfs.mountedArchiveSummary.isEmpty ? "无" : vfs.mountedArchiveSummary.joined(separator: ", "))",
+            "当前背景：\(state.backgroundPath.isEmpty ? state.backgroundColorHex : state.backgroundPath)"
+        ].joined(separator: "\n")
+    }
+
     func captureSnapshot() -> Data? {
         let snap = Snapshot(
             currentStorage: currentStorage,
@@ -650,6 +661,7 @@ final class KiriKiriRuntime: VNRuntimeEngine {
                     id: id,
                     rect: CGRect(x: x, y: y, width: img.size.width, height: img.size.height),
                     label: graphic,
+                    image: img,
                     targetLabel: target,
                     targetStorage: storage
                 ))

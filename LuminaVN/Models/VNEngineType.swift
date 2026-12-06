@@ -79,9 +79,10 @@ struct VNEngineDetector {
         // 1. ONScripter signature files
         let onsIndicators: [String] = [
             "nscript.dat", "nscr_sec.dat", "nscript.___",
-            "0.txt", "00.txt", "00.utf", "arc.nsa", "arc.sar", "arc1.nsa"
+            "0.txt", "00.txt", "00.utf", "arc.nsa", "arc.sar", "arc1.nsa", "00.ns2", "arc.ns2"
         ]
-        if onsIndicators.contains(where: { lowerNames.contains($0) }) {
+        if onsIndicators.contains(where: { lowerNames.contains($0) })
+            || lowerNames.contains(where: { $0.hasSuffix(".nsa") || $0.hasSuffix(".ns2") || $0.hasSuffix(".sar") }) {
             return (.onscripter, root)
         }
 

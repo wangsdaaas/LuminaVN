@@ -71,6 +71,24 @@ enum EncodingHelper {
         return gbk ?? sjis ?? String(decoding: rawBytes, as: UTF8.self)
     }
 
+    /// Return all plausible decoded filename variants (UTF-8, GB18030/GBK, Shift-JIS) for archive lookup indexing.
+    static func allDecodedFilenameVariants(_ rawBytes: Data) -> [String] {
+        var variants: [String] = []
+        if let u = String(data: rawBytes, encoding: .utf8), !u.isEmpty {
+            variants.append(u)
+        }
+        if let g = String(data: rawBytes, encoding: gbkEncoding), !g.isEmpty, !variants.contains(g) {
+            variants.append(g)
+        }
+        if let s = String(data: rawBytes, encoding: shiftJISEncoding), !s.isEmpty, !variants.contains(s) {
+            variants.append(s)
+        }
+        if variants.isEmpty {
+            variants.append(String(decoding: rawBytes, as: UTF8.self))
+        }
+        return variants
+    }
+
     private static func japaneseScore(_ text: String) -> Int {
         var score = 0
         for scalar in text.unicodeScalars.prefix(2000) {

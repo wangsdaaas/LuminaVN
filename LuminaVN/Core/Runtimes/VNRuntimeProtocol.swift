@@ -28,5 +28,12 @@ protocol VNRuntimeEngine: AnyObject {
     func captureSnapshot() -> Data?
     func restoreSnapshot(_ data: Data) -> Bool
     func updateAudioVolumes(bgm: Double, se: Double)
+    func diagnosticsSummary() -> String
     func stop()
+}
+
+extension VNRuntimeEngine {
+    func diagnosticsSummary() -> String {
+        "引擎：\(engineType.displayName)\n画布：\(Int(state.virtualWidth))×\(Int(state.virtualHeight))"
+    }
 }

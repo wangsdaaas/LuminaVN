@@ -49,9 +49,13 @@ struct VNSpriteLayer: Identifiable, Equatable {
     var imagePath: String
     var image: UIImage?
     var alignment: VNLayerAlignment
-    /// Normalized or virtual-canvas coordinates (used when alignment == .custom)
+    /// Virtual-canvas coordinates (top-left for standard sprites, center when isCentered == true for lsp2)
     var x: CGFloat
     var y: CGFloat
+    var scaleX: CGFloat = 1.0
+    var scaleY: CGFloat = 1.0
+    var rotationDegrees: Double = 0.0
+    var isCentered: Bool = false
     var opacity: Double
     var visible: Bool
     var zIndex: Double
@@ -66,6 +70,10 @@ struct VNSpriteLayer: Identifiable, Equatable {
         lhs.alignment == rhs.alignment &&
         lhs.x == rhs.x &&
         lhs.y == rhs.y &&
+        lhs.scaleX == rhs.scaleX &&
+        lhs.scaleY == rhs.scaleY &&
+        lhs.rotationDegrees == rhs.rotationDegrees &&
+        lhs.isCentered == rhs.isCentered &&
         lhs.opacity == rhs.opacity &&
         lhs.visible == rhs.visible &&
         lhs.zIndex == rhs.zIndex &&
@@ -79,8 +87,34 @@ struct VNHotspotButton: Identifiable, Equatable {
     /// Coordinates in logical canvas space (virtualWidth x virtualHeight)
     let rect: CGRect
     let label: String?
+    let image: UIImage?
     let targetLabel: String?
     let targetStorage: String?
+
+    init(
+        id: Int,
+        rect: CGRect,
+        label: String? = nil,
+        image: UIImage? = nil,
+        targetLabel: String? = nil,
+        targetStorage: String? = nil
+    ) {
+        self.id = id
+        self.rect = rect
+        self.label = label
+        self.image = image
+        self.targetLabel = targetLabel
+        self.targetStorage = targetStorage
+    }
+
+    static func == (lhs: VNHotspotButton, rhs: VNHotspotButton) -> Bool {
+        lhs.id == rhs.id &&
+        lhs.rect == rhs.rect &&
+        lhs.label == rhs.label &&
+        (lhs.image != nil) == (rhs.image != nil) &&
+        lhs.targetLabel == rhs.targetLabel &&
+        lhs.targetStorage == rhs.targetStorage
+    }
 }
 
 struct VNSceneState: Equatable {

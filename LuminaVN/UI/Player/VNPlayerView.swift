@@ -129,6 +129,10 @@ final class VNPlayerViewModel: ObservableObject {
         runtime?.updateAudioVolumes(bgm: settings.bgmVolume, se: settings.seVolume)
     }
 
+    func diagnosticsText() -> String {
+        runtime?.diagnosticsSummary() ?? "运行时未初始化"
+    }
+
     func saveToSlot(_ slotIndex: Int, store: GameLibraryStore) {
         guard let snapshotData = runtime?.captureSnapshot() else {
             showToast("当前引擎不支持存档")
@@ -371,6 +375,7 @@ private struct NativeVNPlayerView: View {
     let onExit: () -> Void
 
     @State private var showBacklog = false
+    @State private var showDiagnostics = false
     @State private var saveLoadMode: SaveLoadMode?
     @State private var showExitConfirm = false
     @State private var currentOrientation: VNOrientationPreference
@@ -421,6 +426,7 @@ private struct NativeVNPlayerView: View {
                                 onOpenSave: { saveLoadMode = .save },
                                 onOpenLoad: { saveLoadMode = .load },
                                 onRotate: toggleOrientation,
+                                onOpenDiagnostics: { showDiagnostics = true },
                                 onExit: { showExitConfirm = true }
                             )
                             .padding(.bottom, max(6, geo.safeAreaInsets.bottom))
@@ -469,6 +475,34 @@ private struct NativeVNPlayerView: View {
         .sheet(isPresented: $showBacklog) {
             BacklogSheet(entries: vm.sceneState.backlog) { voiceFile in
                 vm.replayVoice(voiceFile)
+            }
+        }
+        .sheet(isPresented: $showDiagnostics) {
+            NavigationStack {
+                ZStack {
+                    LuminaTheme.background.ignoresSafeArea()
+                    ScrollView {
+                        Text(vm.diagnosticsText())
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundStyle(.white)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(16)
+                    }
+                }
+                .navigationTitle("引擎运行诊断")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button("复制") {
+                            UIPasteboard.general.string = vm.diagnosticsText()
+                            vm.showToast("诊断信息已复制")
+                        }
+                    }
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("关闭") { showDiagnostics = false }
+                    }
+                }
             }
         }
         .sheet(item: $saveLoadMode) { mode in
@@ -529,11 +563,20 @@ private struct NativeVNPlayerView: View {
                     Button {
                         vm.triggerHotspot(btn)
                     } label: {
-                        RoundedRectangle(cornerRadius: 8)
-                            .stroke(LuminaTheme.accent.opacity(0.65), lineWidth: 1.5)
-                            .background(LuminaTheme.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
-                            .frame(width: btn.rect.width * scaleX, height: btn.rect.height * scaleY)
+                        if let btnImg = btn.image {
+                            Image(uiImage: btnImg)
+                                .resizable()
+                                .aspectRatio(contentMode: .fill)
+                                .frame(width: btn.rect.width * scaleX, height: btn.rect.height * scaleY)
+                                .clipped()
+                        } else {
+                            RoundedRectangle(cornerRadius: 8)
+                                .stroke(LuminaTheme.accent.opacity(0.65), lineWidth: 1.5)
+                                .background(LuminaTheme.accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
+                                .frame(width: btn.rect.width * scaleX, height: btn.rect.height * scaleY)
+                        }
                     }
+                    .buttonStyle(.plain)
                     .position(
                         x: (btn.rect.midX) * scaleX,
                         y: (btn.rect.midY) * scaleY
@@ -562,11 +605,14 @@ private struct NativeVNPlayerView: View {
             .opacity(sprite.opacity)
 
         if sprite.alignment == .custom {
-            let w = image.size.width * scaleX
-            let h = image.size.height * scaleY
+            let w = image.size.width * scaleX * max(0.05, abs(sprite.scaleX))
+            let h = image.size.height * scaleY * max(0.05, abs(sprite.scaleY))
+            let posX = sprite.isCentered ? (sprite.x * scaleX) : (sprite.x * scaleX + w / 2)
+            let posY = sprite.isCentered ? (sprite.y * scaleY) : (sprite.y * scaleY + h / 2)
             baseView
                 .frame(width: w, height: h)
-                .position(x: sprite.x * scaleX + w / 2, y: sprite.y * scaleY + h / 2)
+                .rotationEffect(.degrees(sprite.rotationDegrees))
+                .position(x: posX, y: posY)
                 .onTapGesture {
                     if sprite.buttonID != nil {
                         vm.triggerSpriteButton(sprite)

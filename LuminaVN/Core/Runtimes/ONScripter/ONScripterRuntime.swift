@@ -11,10 +11,15 @@ final class ONScripterRuntime: VNRuntimeEngine {
     private let audio = VNAudioEngine()
     private let encoding: VNTextEncodingOption
 
-    private var script = ONScripterScript(lines: [], labels: [:])
+    private var script = ONScripterScript(
+        lines: [], labels: [:], jumpAnchors: [],
+        virtualWidth: 800, virtualHeight: 600, sourceName: ""
+    )
     private var pc: Int = 0
     private var statementQueue: [String] = []
+    private var dialogueQueue: [DialogueSegment] = []
     private var callStack: [Int] = []
+    private var subArgStack: [[String]] = []
     private var forStack: [ForFrame] = []
 
     private var numVars: [Int: Int] = [:]
@@ -22,16 +27,34 @@ final class ONScripterRuntime: VNRuntimeEngine {
     private var numAliases: [String: Int] = [:]
     private var strAliases: [String: String] = [:]
     private var customSubs: Set<String> = []
-    private var lastSubArgs: [String] = []
 
     private var standingSprites: [String: VNSpriteLayer] = [:] // "l", "c", "r"
     private var numberedSprites: [Int: VNSpriteLayer] = [:]
+    private var numberedSprites2: [Int: VNSpriteLayer] = [:]
+    private var btndefImage: UIImage?
+    private var btndefPath: String = ""
+
     private var pendingButtonTargetVar: Int?
     private var isSelectGosubMode: Bool = false
     private var pendingSelectResultVar: Int?
+    private var cselOptions: [VNChoiceOption] = []
     private var clearTextOnNextClick: Bool = false
     private var isRunningDefine: Bool = false
     private var currentVoicePath: String?
+    private var currentLabelName: String = ""
+    private var timerStartDate = Date()
+
+    // Diagnostics tracking
+    private var missingAssets: [String] = []
+    private var unhandledCommands: Set<String> = []
+    private var hasLuaScript: Bool = false
+
+    private struct DialogueSegment {
+        let text: String
+        let waitForClick: Bool
+        let clearAfter: Bool
+        let noNewline: Bool
+    }
 
     private struct ForFrame: Codable {
         let varIndex: Int
@@ -77,21 +100,26 @@ final class ONScripterRuntime: VNRuntimeEngine {
     func start() throws {
         script = try ONScripterParser.loadScript(from: vfs, encoding: encoding)
         resetRuntimeState()
+        state.virtualWidth = script.virtualWidth
+        state.virtualHeight = script.virtualHeight
+        hasLuaScript = (vfs.readFile("system.lua") != nil)
 
-        // Execute *define block first if present
+        // Execute *define block with generous step budget for large commercial games
         if let defineLine = script.labels["define"] {
             isRunningDefine = true
             pc = defineLine + 1
-            runLoop(maxSteps: 8000)
+            runLoop(maxSteps: 300_000)
             isRunningDefine = false
         }
 
         if let startLine = script.labels["start"] {
             pc = startLine + 1
+            currentLabelName = "*start"
         } else {
             pc = 0
         }
         statementQueue.removeAll()
+        dialogueQueue.removeAll()
         runLoop()
         emitState()
     }
@@ -128,6 +156,7 @@ final class ONScripterRuntime: VNRuntimeEngine {
         if isSelectGosubMode {
             isSelectGosubMode = false
             callStack.append(pc)
+            subArgStack.append([])
         }
         jumpToLabel(option.targetLabel)
         runLoop()
@@ -141,7 +170,6 @@ final class ONScripterRuntime: VNRuntimeEngine {
             numVars[varIdx] = id
             pendingButtonTargetVar = nil
         }
-        state.hotspots = []
         runLoop()
         emitState()
     }
@@ -156,6 +184,30 @@ final class ONScripterRuntime: VNRuntimeEngine {
 
     func stop() {
         audio.stopAll()
+    }
+
+    func diagnosticsSummary() -> String {
+        var lines: [String] = []
+        lines.append("引擎：ONScripter (\(script.sourceName))")
+        lines.append("画布分辨率：\(Int(state.virtualWidth))×\(Int(state.virtualHeight))")
+        lines.append("当前执行位置：第 \(pc) 行 / \(script.lines.count) 行 (\(currentLabelName))")
+        lines.append("松散文件数：\(vfs.looseFileCount)")
+        lines.append("已挂载封包：\(vfs.mountedArchiveSummary.isEmpty ? "无" : vfs.mountedArchiveSummary.joined(separator: ", "))")
+        if hasLuaScript {
+            lines.append("⚠️ 检测到 system.lua：部分依赖 NSLua 扩展的菜单/系统界面可能无法完整渲染")
+        }
+        lines.append("当前背景：\(state.backgroundPath.isEmpty ? state.backgroundColorHex : state.backgroundPath) (\(state.backgroundImage != nil ? "已加载" : "未加载"))")
+        lines.append("活跃精灵数：\(state.sprites.filter(\.visible).count) / 按钮热区数：\(state.hotspots.count)")
+        if !missingAssets.isEmpty {
+            lines.append("\n最近缺失的资源路径：")
+            for m in missingAssets.suffix(12) {
+                lines.append("  • \(m)")
+            }
+        }
+        if !unhandledCommands.isEmpty {
+            lines.append("\n忽略的扩展指令：\(Array(unhandledCommands).sorted().prefix(25).joined(separator: ", "))")
+        }
+        return lines.joined(separator: "\n")
     }
 
     func captureSnapshot() -> Data? {
@@ -206,33 +258,29 @@ final class ONScripterRuntime: VNRuntimeEngine {
         }
         audio.stopAll()
         statementQueue.removeAll()
+        dialogueQueue.removeAll()
         pc = snap.pc
         callStack = snap.callStack
+        subArgStack = Array(repeating: [], count: callStack.count)
         forStack = snap.forStack
         numVars = Dictionary(uniqueKeysWithValues: snap.numVars.compactMap { k, v in Int(k).map { ($0, v) } })
         strVars = Dictionary(uniqueKeysWithValues: snap.strVars.compactMap { k, v in Int(k).map { ($0, v) } })
 
         state.backgroundPath = snap.backgroundPath
         state.backgroundColorHex = snap.backgroundColorHex
-        if !snap.backgroundPath.isEmpty {
-            let parsed = ONScripterParser.parseImageTag(snap.backgroundPath)
-            state.backgroundImage = VNImageLoader.loadImage(from: vfs, path: parsed.path, alphaMode: parsed.alphaMode)
-        } else {
-            state.backgroundImage = nil
-        }
+        state.backgroundImage = snap.backgroundPath.isEmpty ? nil : loadONSImage(snap.backgroundPath)
 
         standingSprites.removeAll()
         for (posKey, rawPath) in snap.standingPaths {
-            let parsed = ONScripterParser.parseImageTag(rawPath)
-            if let img = VNImageLoader.loadImage(from: vfs, path: parsed.path, alphaMode: parsed.alphaMode) {
+            if let img = loadONSImage(rawPath) {
                 standingSprites[posKey] = makeStandingLayer(posKey: posKey, rawPath: rawPath, image: img)
             }
         }
 
         numberedSprites.removeAll()
+        numberedSprites2.removeAll()
         for sp in snap.spriteSnapshots {
-            let parsed = ONScripterParser.parseImageTag(sp.imagePath)
-            let img = VNImageLoader.loadImage(from: vfs, path: parsed.path, alphaMode: parsed.alphaMode)
+            let img = loadONSImage(sp.imagePath)
             numberedSprites[sp.slot] = VNSpriteLayer(
                 id: "ons_sp_\(sp.slot)",
                 imagePath: sp.imagePath,
@@ -277,7 +325,9 @@ final class ONScripterRuntime: VNRuntimeEngine {
     private func resetRuntimeState() {
         pc = 0
         statementQueue.removeAll()
+        dialogueQueue.removeAll()
         callStack.removeAll()
+        subArgStack.removeAll()
         forStack.removeAll()
         numVars.removeAll()
         strVars.removeAll()
@@ -286,16 +336,30 @@ final class ONScripterRuntime: VNRuntimeEngine {
         customSubs.removeAll()
         standingSprites.removeAll()
         numberedSprites.removeAll()
+        numberedSprites2.removeAll()
+        btndefImage = nil
+        btndefPath = ""
+        cselOptions.removeAll()
+        missingAssets.removeAll()
+        unhandledCommands.removeAll()
         clearTextOnNextClick = false
-        state = VNSceneState(virtualWidth: 800, virtualHeight: 600)
+        timerStartDate = Date()
+        state = VNSceneState(virtualWidth: script.virtualWidth, virtualHeight: script.virtualHeight)
     }
 
-    private func runLoop(maxSteps: Int = 4000) {
+    private func runLoop(maxSteps: Int = 12_000) {
         var steps = 0
         while steps < maxSteps {
             steps += 1
             if state.isWaitingForClick || state.isWaitingForChoice || state.isWaitingForButton || state.isEnded {
                 break
+            }
+
+            // Drain any pending inline dialogue segments first
+            if !dialogueQueue.isEmpty {
+                let seg = dialogueQueue.removeFirst()
+                applyDialogueSegment(seg)
+                continue
             }
 
             if !statementQueue.isEmpty {
@@ -320,14 +384,30 @@ final class ONScripterRuntime: VNRuntimeEngine {
                 continue
             }
 
+            // `~` is the ONScripter jumpb/jumpf jump bookmark — NEVER dialogue!
+            if trimmed == "~" {
+                continue
+            }
+
             // Label line
             if trimmed.hasPrefix("*") {
-                if isRunningDefine {
-                    let lbl = trimmed.dropFirst().prefix(while: { !$0.isWhitespace }).lowercased()
-                    if lbl == "start" {
-                        break
-                    }
+                let lbl = trimmed.dropFirst().prefix(while: { !$0.isWhitespace && $0 != ";" && $0 != ":" }).lowercased()
+                currentLabelName = "*\(lbl)"
+                if isRunningDefine && lbl == "start" {
+                    break
                 }
+                continue
+            }
+
+            // Standalone click-wait markers
+            if trimmed == "\\" {
+                state.isWaitingForClick = true
+                clearTextOnNextClick = true
+                continue
+            }
+            if trimmed == "@" {
+                state.isWaitingForClick = true
+                clearTextOnNextClick = false
                 continue
             }
 
@@ -342,9 +422,17 @@ final class ONScripterRuntime: VNRuntimeEngine {
                 continue
             }
 
-            // Check if this line is dialogue text vs command
+            // Leading `:` means command sequence
+            if trimmed.hasPrefix(":") {
+                let stmts = ONScripterParser.splitStatements(String(trimmed.dropFirst()))
+                if !stmts.isEmpty {
+                    statementQueue.insert(contentsOf: stmts, at: 0)
+                }
+                continue
+            }
+
             if isDialogueLine(trimmed) {
-                processDialogueLine(trimmed)
+                enqueueDialogueLine(trimmed)
             } else {
                 let stmts = ONScripterParser.splitStatements(trimmed)
                 if !stmts.isEmpty {
@@ -356,81 +444,105 @@ final class ONScripterRuntime: VNRuntimeEngine {
 
     private func isDialogueLine(_ trimmed: String) -> Bool {
         guard let first = trimmed.first else { return false }
-        if first == "`" || first == "^" || first == "「" || first == "『" || first == "【" || first == "（" {
+        if first == "~" || first == ":" || first == ";" || first == "*" {
+            return false
+        }
+        if first == "`" || first == "^" || first == "「" || first == "『" || first == "【" || first == "（" || first == "—" || first == "…" {
+            return true
+        }
+        // Inline color code followed by dialogue (e.g., `#FFFFFF你好`)
+        if first == "#" && trimmed.count > 7 {
             return true
         }
         // Non-ASCII leading character (Chinese / Japanese text) is always dialogue in ONScripter
         if !first.isASCII {
             return true
         }
-        // Check if leading identifier is a known command or custom defsub
+        // Check leading ASCII identifier against known commands / defsubs
         let token = trimmed.prefix(while: { $0.isLetter || $0.isNumber || $0 == "_" }).lowercased()
-        if token.isEmpty { return true }
+        if token.isEmpty {
+            return true
+        }
         if customSubs.contains(token) || Self.knownCommands.contains(token) {
             return false
         }
         return false
     }
 
-    private func processDialogueLine(_ raw: String) {
+    private func enqueueDialogueLine(_ raw: String) {
         var text = raw
         if text.hasPrefix("`") { text.removeFirst() }
 
-        var waitForClick = false
-        var clearAfter = false
-        var noNewline = false
-
-        if text.hasSuffix("\\") {
-            text.removeLast()
-            waitForClick = true
-            clearAfter = true
-        } else if text.hasSuffix("@") {
-            text.removeLast()
-            waitForClick = true
-        } else if text.hasSuffix("/") {
-            text.removeLast()
-            noNewline = true
-        } else {
-            // Standard ONScripter line breaks wait at page end or continue
-            waitForClick = true
-            clearAfter = true
+        // Split inline `@` (click wait) and `\` (click wait + clear page)
+        var segments: [DialogueSegment] = []
+        var buf = ""
+        let chars = Array(text)
+        var i = 0
+        while i < chars.count {
+            let ch = chars[i]
+            if ch == "\\" {
+                segments.append(DialogueSegment(text: buf, waitForClick: true, clearAfter: true, noNewline: false))
+                buf = ""
+            } else if ch == "@" {
+                segments.append(DialogueSegment(text: buf, waitForClick: true, clearAfter: false, noNewline: false))
+                buf = ""
+            } else if ch == "/" && i == chars.count - 1 {
+                segments.append(DialogueSegment(text: buf, waitForClick: false, clearAfter: false, noNewline: true))
+                buf = ""
+            } else if ch == "^" {
+                // No-wait pause marker
+            } else {
+                buf.append(ch)
+            }
+            i += 1
         }
+        if !buf.isEmpty {
+            segments.append(DialogueSegment(text: buf, waitForClick: false, clearAfter: false, noNewline: false))
+        }
+        if !segments.isEmpty {
+            dialogueQueue.insert(contentsOf: segments, at: 0)
+        }
+    }
 
-        // Strip inline ONScripter formatting escapes like !w500, !d500, !s20, _
-        text = cleanDialogueText(text)
-        let (detectedSpeaker, cleanedBody) = extractSpeaker(from: text)
+    private func applyDialogueSegment(_ seg: DialogueSegment) {
+        let cleaned = cleanDialogueText(seg.text)
+        let (detectedSpeaker, body) = extractSpeaker(from: cleaned)
         if !detectedSpeaker.isEmpty {
             state.speakerName = detectedSpeaker
         }
 
-        if !cleanedBody.isEmpty {
+        if !body.isEmpty {
             if state.fullDialogueText.isEmpty {
-                state.fullDialogueText = cleanedBody
+                state.fullDialogueText = body
             } else {
-                state.fullDialogueText += (noNewline ? "" : "\n") + cleanedBody
+                state.fullDialogueText += (seg.noNewline ? "" : "\n") + body
             }
             state.isDialogueVisible = true
             state.backlog.append(VNBacklogEntry(
                 speaker: state.speakerName,
-                text: cleanedBody,
+                text: body,
                 voiceFile: currentVoicePath
             ))
             currentVoicePath = nil
         }
 
-        if waitForClick {
+        if seg.waitForClick {
             state.isWaitingForClick = true
-            clearTextOnNextClick = clearAfter
+            clearTextOnNextClick = seg.clearAfter
         }
     }
 
     private func cleanDialogueText(_ input: String) -> String {
         var result = input
-        // Interpolate $str and %num inside dialogue when preceded by explicit syntax
-        let pattern = #"![wds]\d+"#
-        if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) {
+        // Strip inline color codes `#RRGGBB`
+        if let colorRegex = try? NSRegularExpression(pattern: #"#[0-9a-fA-F]{6}"#) {
             let range = NSRange(result.startIndex..., in: result)
-            result = regex.stringByReplacingMatches(in: result, range: range, withTemplate: "")
+            result = colorRegex.stringByReplacingMatches(in: result, range: range, withTemplate: "")
+        }
+        // Strip inline ONScripter formatting escapes like !w500, !d500, !s20, !sd
+        if let escRegex = try? NSRegularExpression(pattern: #"!(?:[wds]\d+|sd)"#, options: [.caseInsensitive]) {
+            let range = NSRange(result.startIndex..., in: result)
+            result = escRegex.stringByReplacingMatches(in: result, range: range, withTemplate: "")
         }
         result = result.replacingOccurrences(of: "_", with: "")
         return result.trimmingCharacters(in: .whitespaces)
@@ -440,29 +552,42 @@ final class ONScripterRuntime: VNRuntimeEngine {
         if text.hasPrefix("【"), let end = text.firstIndex(of: "】") {
             let speaker = String(text[text.index(after: text.startIndex)..<end])
             let body = String(text[text.index(after: end)...]).trimmingCharacters(in: .whitespaces)
-            return (speaker, body.isEmpty ? text : body)
+            return (speaker, body)
         }
         return ("", text)
     }
 
     private func executeStatement(_ stmt: String) {
         let trimmed = stmt.trimmingCharacters(in: .whitespaces)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty, trimmed != "~" else { return }
 
-        // Split command keyword and rest
+        if trimmed == "\\" {
+            state.isWaitingForClick = true
+            clearTextOnNextClick = true
+            return
+        }
+        if trimmed == "@" {
+            state.isWaitingForClick = true
+            clearTextOnNextClick = false
+            return
+        }
+        if trimmed.hasPrefix("`") {
+            enqueueDialogueLine(trimmed)
+            return
+        }
+
         let cmdEnd = trimmed.firstIndex(where: { $0.isWhitespace || $0 == "," }) ?? trimmed.endIndex
         let cmd = String(trimmed[..<cmdEnd]).lowercased()
         let rest = String(trimmed[cmdEnd...]).trimmingCharacters(in: .whitespaces)
 
-        // Handle inline conditionals: if <cond> <then_stmt> / notif <cond> <then_stmt>
         if cmd == "if" || cmd == "notif" {
             executeConditional(rest, negated: cmd == "notif")
             return
         }
 
-        // Handle custom defsub invocation
         if customSubs.contains(cmd) {
-            lastSubArgs = ONScripterParser.splitArgs(rest)
+            let subArgs = ONScripterParser.splitArgs(rest)
+            subArgStack.append(subArgs)
             callStack.append(pc)
             jumpToLabel(cmd)
             return
@@ -474,6 +599,11 @@ final class ONScripterRuntime: VNRuntimeEngine {
         case "game":
             if isRunningDefine {
                 pc = script.lines.count
+            }
+
+        case "nsadir":
+            if let dir = args.first {
+                vfs.addSearchPrefix(evalString(dir))
             }
 
         case "numalias":
@@ -492,8 +622,9 @@ final class ONScripterRuntime: VNRuntimeEngine {
             }
 
         case "getparam":
-            for (idx, target) in args.enumerated() where idx < lastSubArgs.count {
-                assignVar(target: target, rawValue: lastSubArgs[idx])
+            let currentArgs = subArgStack.last ?? []
+            for (idx, target) in args.enumerated() where idx < currentArgs.count {
+                assignVar(target: target, rawValue: currentArgs[idx])
             }
 
         case "caption":
@@ -509,20 +640,44 @@ final class ONScripterRuntime: VNRuntimeEngine {
         case "gosub":
             if let target = args.first {
                 callStack.append(pc)
+                subArgStack.append([])
                 jumpToLabel(target)
             }
 
         case "return":
             if let returnPC = callStack.popLast() {
+                _ = subArgStack.popLast()
                 pc = returnPC
                 if let overrideTarget = args.first, overrideTarget.hasPrefix("*") {
                     jumpToLabel(overrideTarget)
                 }
             }
 
+        case "jumpb":
+            if let targetAnchor = script.jumpAnchors.last(where: { $0 < pc - 1 }) {
+                pc = targetAnchor + 1
+                statementQueue.removeAll()
+            }
+
+        case "jumpf":
+            if let targetAnchor = script.jumpAnchors.first(where: { $0 >= pc }) {
+                pc = targetAnchor + 1
+                statementQueue.removeAll()
+            }
+
+        case "tablegoto":
+            if args.count >= 2 {
+                let idx = evalInt(args[0])
+                let labelArgIdx = idx + 1
+                if labelArgIdx >= 1 && labelArgIdx < args.count {
+                    jumpToLabel(args[labelArgIdx])
+                }
+            }
+
         case "skip":
             if let delta = args.first {
                 pc = max(0, pc + evalInt(delta) - 1)
+                statementQueue.removeAll()
             }
 
         case "mov":
@@ -593,6 +748,19 @@ final class ONScripterRuntime: VNRuntimeEngine {
                 numVars[idx] = (a == b) ? 0 : (a < b ? -1 : 1)
             }
 
+        case "len":
+            if args.count >= 2, let idx = resolveVarIndex(args[0]) {
+                numVars[idx] = evalString(args[1]).count
+            }
+
+        case "mid":
+            if args.count >= 4, let idx = resolveVarIndex(args[0]) {
+                let src = Array(evalString(args[1]))
+                let start = max(0, min(src.count, evalInt(args[2])))
+                let length = max(0, min(src.count - start, evalInt(args[3])))
+                strVars[idx] = String(src[start..<(start + length)])
+            }
+
         case "itoa", "itoa2":
             if args.count >= 2, let idx = resolveVarIndex(args[0]) {
                 strVars[idx] = String(evalInt(args[1]))
@@ -601,6 +769,29 @@ final class ONScripterRuntime: VNRuntimeEngine {
         case "atoi":
             if args.count >= 2, let idx = resolveVarIndex(args[0]) {
                 numVars[idx] = Int(evalString(args[1])) ?? 0
+            }
+
+        case "resettimer":
+            timerStartDate = Date()
+
+        case "gettimer":
+            if let first = args.first, let idx = resolveVarIndex(first) {
+                numVars[idx] = Int(Date().timeIntervalSince(timerStartDate) * 1000)
+            }
+
+        case "getversion":
+            if let first = args.first, let idx = resolveVarIndex(first) {
+                numVars[idx] = 296
+            }
+
+        case "ispage":
+            if let first = args.first, let idx = resolveVarIndex(first) {
+                numVars[idx] = clearTextOnNextClick ? 1 : 0
+            }
+
+        case "isskip":
+            if let first = args.first, let idx = resolveVarIndex(first) {
+                numVars[idx] = 0
             }
 
         case "for":
@@ -634,8 +825,7 @@ final class ONScripterRuntime: VNRuntimeEngine {
             if args.count >= 2 {
                 let posKey = args[0].lowercased()
                 let imgSpec = evalString(args[1])
-                let parsed = ONScripterParser.parseImageTag(imgSpec)
-                if let img = VNImageLoader.loadImage(from: vfs, path: parsed.path, alphaMode: parsed.alphaMode) {
+                if let img = loadONSImage(imgSpec) {
                     standingSprites[posKey] = makeStandingLayer(posKey: posKey, rawPath: imgSpec, image: img)
                     rebuildSpriteList()
                 }
@@ -650,16 +840,15 @@ final class ONScripterRuntime: VNRuntimeEngine {
             }
             rebuildSpriteList()
 
-        case "lsp", "lsph", "lsp2", "lsph2":
+        case "lsp", "lsph":
             if args.count >= 4 {
                 let slot = evalInt(args[0])
                 let imgSpec = evalString(args[1])
                 let x = CGFloat(evalInt(args[2]))
                 let y = CGFloat(evalInt(args[3]))
                 let alpha = args.count >= 5 ? Double(evalInt(args[4])) / 255.0 : 1.0
-                let visible = !cmd.hasPrefix("lsph")
-                let parsed = ONScripterParser.parseImageTag(imgSpec)
-                let img = VNImageLoader.loadImage(from: vfs, path: parsed.path, alphaMode: parsed.alphaMode)
+                let visible = (cmd == "lsp")
+                let img = loadONSImage(imgSpec)
                 numberedSprites[slot] = VNSpriteLayer(
                     id: "ons_sp_\(slot)",
                     imagePath: imgSpec,
@@ -674,12 +863,87 @@ final class ONScripterRuntime: VNRuntimeEngine {
                 rebuildSpriteList()
             }
 
+        case "lsp2", "lsph2", "lsp2add", "lsph2add":
+            if args.count >= 7 {
+                let slot = evalInt(args[0])
+                let imgSpec = evalString(args[1])
+                let cx = CGFloat(evalInt(args[2]))
+                let cy = CGFloat(evalInt(args[3]))
+                let sx = CGFloat(evalInt(args[4])) / 100.0
+                let sy = CGFloat(evalInt(args[5])) / 100.0
+                let angle = Double(evalInt(args[6]))
+                let alpha = args.count >= 8 ? Double(evalInt(args[7])) / 255.0 : 1.0
+                let visible = !cmd.hasPrefix("lsph")
+                let img = loadONSImage(imgSpec)
+                numberedSprites2[slot] = VNSpriteLayer(
+                    id: "ons_sp2_\(slot)",
+                    imagePath: imgSpec,
+                    image: img,
+                    alignment: .custom,
+                    x: cx,
+                    y: cy,
+                    scaleX: sx,
+                    scaleY: sy,
+                    rotationDegrees: angle,
+                    isCentered: true,
+                    opacity: max(0, min(1, alpha)),
+                    visible: visible,
+                    zIndex: Double(2000 - slot)
+                )
+                rebuildSpriteList()
+            }
+
+        case "strsp", "strsph":
+            if args.count >= 4 {
+                let slot = evalInt(args[0])
+                let text = evalString(args[1])
+                let x = CGFloat(evalInt(args[2]))
+                let y = CGFloat(evalInt(args[3]))
+                let fontSize: CGFloat = args.count >= 7 ? CGFloat(max(12, evalInt(args[6]))) : 24
+                let colorHex = args.last(where: { $0.contains("#") }).map(evalString) ?? "#FFFFFF"
+                let img = VNImageLoader.makeTextImage(text: text, fontSize: fontSize, colorHex: colorHex)
+                numberedSprites[slot] = VNSpriteLayer(
+                    id: "ons_sp_\(slot)",
+                    imagePath: ":s;\(text)",
+                    image: img,
+                    alignment: .custom,
+                    x: x,
+                    y: y,
+                    opacity: 1.0,
+                    visible: cmd == "strsp",
+                    zIndex: Double(1000 - slot)
+                )
+                rebuildSpriteList()
+            }
+
         case "vsp":
             if args.count >= 2 {
                 let slot = evalInt(args[0])
                 let vis = evalInt(args[1]) != 0
                 if var sp = numberedSprites[slot] {
                     sp.visible = vis
+                    numberedSprites[slot] = sp
+                    rebuildSpriteList()
+                }
+            }
+
+        case "vsp2":
+            if args.count >= 2 {
+                let slot = evalInt(args[0])
+                let vis = evalInt(args[1]) != 0
+                if var sp = numberedSprites2[slot] {
+                    sp.visible = vis
+                    numberedSprites2[slot] = sp
+                    rebuildSpriteList()
+                }
+            }
+
+        case "cell":
+            if args.count >= 2 {
+                let slot = evalInt(args[0])
+                let cellIdx = evalInt(args[1])
+                if var sp = numberedSprites[slot] {
+                    sp.image = loadONSImage(sp.imagePath, cellIndex: cellIdx)
                     numberedSprites[slot] = sp
                     rebuildSpriteList()
                 }
@@ -706,6 +970,28 @@ final class ONScripterRuntime: VNRuntimeEngine {
                 }
             }
 
+        case "msp2", "amsp2":
+            if args.count >= 6 {
+                let slot = evalInt(args[0])
+                let x = CGFloat(evalInt(args[1]))
+                let y = CGFloat(evalInt(args[2]))
+                let sx = CGFloat(evalInt(args[3])) / 100.0
+                let sy = CGFloat(evalInt(args[4])) / 100.0
+                let angle = Double(evalInt(args[5]))
+                if var sp = numberedSprites2[slot] {
+                    if cmd == "amsp2" {
+                        sp.x = x; sp.y = y; sp.scaleX = sx; sp.scaleY = sy; sp.rotationDegrees = angle
+                    } else {
+                        sp.x += x; sp.y += y; sp.scaleX += sx; sp.scaleY += sy; sp.rotationDegrees += angle
+                    }
+                    if args.count >= 7 {
+                        sp.opacity = max(0, min(1, Double(evalInt(args[6])) / 255.0))
+                    }
+                    numberedSprites2[slot] = sp
+                    rebuildSpriteList()
+                }
+            }
+
         case "csp":
             let slot = args.first.map(evalInt) ?? -1
             if slot < 0 {
@@ -715,9 +1001,34 @@ final class ONScripterRuntime: VNRuntimeEngine {
             }
             rebuildSpriteList()
 
-        case "print":
+        case "csp2":
+            let slot = args.first.map(evalInt) ?? -1
+            if slot < 0 {
+                numberedSprites2.removeAll()
+            } else {
+                numberedSprites2.removeValue(forKey: slot)
+            }
+            rebuildSpriteList()
+
+        case "allsphide":
+            for k in numberedSprites.keys { numberedSprites[k]?.visible = false }
+            rebuildSpriteList()
+
+        case "allspresume":
+            for k in numberedSprites.keys { numberedSprites[k]?.visible = true }
+            rebuildSpriteList()
+
+        case "allsp2hide":
+            for k in numberedSprites2.keys { numberedSprites2[k]?.visible = false }
+            rebuildSpriteList()
+
+        case "allsp2resume":
+            for k in numberedSprites2.keys { numberedSprites2[k]?.visible = true }
+            rebuildSpriteList()
+
+        case "print", "repaint":
             state.transitionToken += 1
-            state.transitionDuration = 0.30
+            state.transitionDuration = 0.25
 
         case "monocro":
             if let arg = args.first {
@@ -741,21 +1052,25 @@ final class ONScripterRuntime: VNRuntimeEngine {
         case "texton":
             state.isDialogueVisible = true
 
+        case "textclear":
+            state.fullDialogueText = ""
+            state.speakerName = ""
+
         case "br":
             state.fullDialogueText += "\n"
 
         case "click":
             state.isWaitingForClick = true
 
-        case "bgm", "mp3", "mp3loop":
+        case "bgm", "mp3", "mp3loop", "ogg", "oggloop":
             if let arg = args.first {
                 let path = evalString(arg)
                 state.currentBGM = path
-                audio.playBGM(from: vfs, path: path, loop: cmd != "mp3")
+                audio.playBGM(from: vfs, path: path, loop: cmd != "mp3" && cmd != "ogg")
             }
 
-        case "bgmstop", "stop", "mp3fadeout":
-            let fadeSec = (cmd == "mp3fadeout" && !args.isEmpty) ? Double(evalInt(args[0])) / 1000.0 : 0
+        case "bgmstop", "stop", "mp3fadeout", "bgmfadeout":
+            let fadeSec = ((cmd == "mp3fadeout" || cmd == "bgmfadeout") && !args.isEmpty) ? Double(evalInt(args[0])) / 1000.0 : 0
             state.currentBGM = nil
             audio.stopBGM(fadeOutDuration: fadeSec)
             if cmd == "stop" { audio.stopSE() }
@@ -785,23 +1100,67 @@ final class ONScripterRuntime: VNRuntimeEngine {
         case "select", "selgosub", "selnum":
             executeSelect(args, mode: cmd)
 
-        case "btndef", "btnclear":
-            state.hotspots.removeAll()
-            for key in numberedSprites.keys {
-                numberedSprites[key]?.buttonID = nil
+        case "csel":
+            cselOptions.removeAll()
+            var idx = 0
+            while idx + 1 < args.count {
+                cselOptions.append(VNChoiceOption(
+                    text: evalString(args[idx]),
+                    targetLabel: args[idx + 1],
+                    payloadIndex: cselOptions.count
+                ))
+                idx += 2
             }
+            if !cselOptions.isEmpty {
+                state.choices = cselOptions
+                state.isWaitingForChoice = true
+            }
+
+        case "btndef":
+            state.hotspots.removeAll()
+            for key in numberedSprites.keys { numberedSprites[key]?.buttonID = nil }
+            rebuildSpriteList()
+            if let pathArg = args.first {
+                let val = evalString(pathArg)
+                if val.lowercased() == "clear" || val.isEmpty {
+                    btndefImage = nil
+                    btndefPath = ""
+                } else {
+                    btndefPath = val
+                    btndefImage = loadONSImage(val)
+                }
+            } else {
+                btndefImage = nil
+                btndefPath = ""
+            }
+
+        case "btnclear":
+            state.hotspots.removeAll()
+            for key in numberedSprites.keys { numberedSprites[key]?.buttonID = nil }
             rebuildSpriteList()
 
         case "btn":
             if args.count >= 5 {
                 let btnID = evalInt(args[0])
-                let rect = CGRect(
-                    x: CGFloat(evalInt(args[1])),
-                    y: CGFloat(evalInt(args[2])),
-                    width: CGFloat(max(24, evalInt(args[3]))),
-                    height: CGFloat(max(24, evalInt(args[4])))
-                )
-                state.hotspots.append(VNHotspotButton(id: btnID, rect: rect, label: nil, targetLabel: nil, targetStorage: nil))
+                let x = CGFloat(evalInt(args[1]))
+                let y = CGFloat(evalInt(args[2]))
+                let w = CGFloat(max(24, evalInt(args[3])))
+                let h = CGFloat(max(24, evalInt(args[4])))
+                let srcX = args.count >= 6 ? CGFloat(evalInt(args[5])) : 0
+                let srcY = args.count >= 7 ? CGFloat(evalInt(args[6])) : 0
+
+                var croppedImg: UIImage?
+                if let sheet = btndefImage {
+                    croppedImg = VNImageLoader.cropImage(sheet, rect: CGRect(x: srcX, y: srcY, width: w, height: h))
+                }
+                state.hotspots.append(VNHotspotButton(
+                    id: btnID,
+                    rect: CGRect(x: x, y: y, width: w, height: h),
+                    label: nil,
+                    image: croppedImg,
+                    targetLabel: nil,
+                    targetStorage: nil
+                ))
             }
 
         case "spbtn", "exbtn":
@@ -825,7 +1184,9 @@ final class ONScripterRuntime: VNRuntimeEngine {
             if let startLine = script.labels["start"] {
                 pc = startLine + 1
                 statementQueue.removeAll()
+                dialogueQueue.removeAll()
                 callStack.removeAll()
+                subArgStack.removeAll()
             }
 
         case "end":
@@ -834,34 +1195,83 @@ final class ONScripterRuntime: VNRuntimeEngine {
             audio.stopAll()
 
         default:
-            // Gracefully skip non-essential visual/system directives (setwindow, effect, wait, delay, etc.)
-            break
+            if !Self.ignorableSystemCommands.contains(cmd) {
+                unhandledCommands.insert(cmd)
+            }
         }
     }
 
+    // MARK: - Conditionals (`if` / `notif`)
+
     private func executeConditional(_ body: String, negated: Bool) {
-        // Parse: <lhs> <op> <rhs> <then-statement>
+        // Parse chained conditions joined by `&&` or `&`, followed by the `then` statement(s)
+        let (condResult, thenClause) = parseAndEvaluateConditions(body)
+        let shouldRun = negated ? !condResult : condResult
+        if shouldRun && !thenClause.isEmpty {
+            let subStmts = ONScripterParser.splitStatements(thenClause)
+            statementQueue.insert(contentsOf: subStmts, at: 0)
+        }
+    }
+
+    private func parseAndEvaluateConditions(_ input: String) -> (Bool, String) {
+        var remaining = input.trimmingCharacters(in: .whitespaces)
+        var overall = true
+
+        while !remaining.isEmpty {
+            let (clauseResult, afterClause) = evalSingleCondition(remaining)
+            overall = overall && clauseResult
+            let nextTrim = afterClause.trimmingCharacters(in: .whitespaces)
+            if nextTrim.hasPrefix("&&") {
+                remaining = String(nextTrim.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+                continue
+            } else if nextTrim.hasPrefix("&") {
+                remaining = String(nextTrim.dropFirst(1)).trimmingCharacters(in: .whitespaces)
+                continue
+            } else {
+                return (overall, nextTrim)
+            }
+        }
+        return (overall, "")
+    }
+
+    private func evalSingleCondition(_ body: String) -> (Bool, String) {
+        let lower = body.lowercased()
+        if lower.hasPrefix("fchk ") || lower.hasPrefix("fchk\t") {
+            let after = String(body.dropFirst(4)).trimmingCharacters(in: .whitespaces)
+            let (arg, rest) = splitFirstTokenOrQuoted(after)
+            let path = evalString(arg)
+            return (vfs.readFile(path) != nil, rest)
+        }
+        if lower.hasPrefix("lchk ") || lower.hasPrefix("lchk\t") {
+            let after = String(body.dropFirst(4)).trimmingCharacters(in: .whitespaces)
+            let (arg, rest) = splitFirstTokenOrQuoted(after)
+            var name = arg.trimmingCharacters(in: .whitespaces)
+            if name.hasPrefix("*") { name.removeFirst() }
+            return (script.labels[name.lowercased()] != nil, rest)
+        }
+
+        // Find comparison operator before the `then` clause
         let ops = ["==", "!=", "<>", ">=", "<=", "=", ">", "<"]
-        var matchedOp: String?
-        var opRange: Range<String.Index>?
+        var bestOp: String?
+        var bestRange: Range<String.Index>?
 
         for op in ops {
-            if let range = body.range(of: op) {
-                matchedOp = op
-                opRange = range
-                break
+            if let r = findUnquotedOperator(in: body, op: op) {
+                if bestRange == nil || r.lowerBound < bestRange!.lowerBound {
+                    bestRange = r
+                    bestOp = op
+                }
             }
         }
 
-        guard let op = matchedOp, let range = opRange else {
-            return
+        guard let op = bestOp, let range = bestRange else {
+            return (false, "")
         }
 
         let lhsRaw = String(body[..<range.lowerBound]).trimmingCharacters(in: .whitespaces)
         let afterOp = String(body[range.upperBound...]).trimmingCharacters(in: .whitespaces)
+        let (rhsRaw, rest) = splitFirstTokenOrQuoted(afterOp)
 
-        // Split rhs value from trailing command
-        let (rhsRaw, thenClause) = splitRhsAndThen(afterOp)
         let isTrue: Bool
         if lhsRaw.hasPrefix("$") || rhsRaw.hasPrefix("\"") || rhsRaw.hasPrefix("$") {
             let l = evalString(lhsRaw)
@@ -888,15 +1298,32 @@ final class ONScripterRuntime: VNRuntimeEngine {
             default: isTrue = false
             }
         }
-
-        let shouldRun = negated ? !isTrue : isTrue
-        if shouldRun && !thenClause.isEmpty {
-            let subStmts = ONScripterParser.splitStatements(thenClause)
-            statementQueue.insert(contentsOf: subStmts, at: 0)
-        }
+        return (isTrue, rest)
     }
 
-    private func splitRhsAndThen(_ text: String) -> (String, String) {
+    private func findUnquotedOperator(in text: String, op: String) -> Range<String.Index>? {
+        var inQuotes = false
+        var i = text.startIndex
+        while i < text.endIndex {
+            let ch = text[i]
+            if ch == "\"" { inQuotes.toggle(); i = text.index(after: i); continue }
+            if !inQuotes && text[i...].hasPrefix(op) {
+                if (op == "<" || op == ">") && (text[i...].hasPrefix("<=") || text[i...].hasPrefix(">=") || text[i...].hasPrefix("<>")) {
+                    i = text.index(i, offsetBy: 2)
+                    continue
+                }
+                if op == "=" && text[i...].hasPrefix("==") {
+                    i = text.index(i, offsetBy: 2)
+                    continue
+                }
+                return i..<text.index(i, offsetBy: op.count)
+            }
+            i = text.index(after: i)
+        }
+        return nil
+    }
+
+    private func splitFirstTokenOrQuoted(_ text: String) -> (String, String) {
         if text.hasPrefix("\"") {
             if let endQuote = text.dropFirst().firstIndex(of: "\"") {
                 let rhs = String(text[...endQuote])
@@ -913,7 +1340,6 @@ final class ONScripterRuntime: VNRuntimeEngine {
     }
 
     private func executeForLoop(_ rest: String) {
-        // Syntax: for %var = start to end [step s]
         let lower = rest.lowercased()
         guard let eqRange = rest.range(of: "="),
               let toRange = lower.range(of: " to ") else { return }
@@ -970,11 +1396,31 @@ final class ONScripterRuntime: VNRuntimeEngine {
         }
     }
 
+    // MARK: - Media & Image Loading
+
+    private func loadONSImage(_ rawSpec: String, cellIndex: Int = 0) -> UIImage? {
+        let spec = ONScripterParser.parseImageSpec(rawSpec)
+        switch spec.kind {
+        case .colorRect(let w, let h, let hex):
+            return VNImageLoader.makeSolidColorImage(width: w, height: h, hex: hex)
+        case .textSprite(let text, let fontSize, let colorHex):
+            return VNImageLoader.makeTextImage(text: text, fontSize: fontSize, colorHex: colorHex)
+        case .file(let path, let alphaMode, let cellCount):
+            if let img = VNImageLoader.loadImage(from: vfs, path: path, alphaMode: alphaMode, cellCount: cellCount, cellIndex: cellIndex) {
+                return img
+            }
+            if !path.isEmpty && !missingAssets.contains(path) && missingAssets.count < 40 {
+                missingAssets.append(path)
+            }
+            return nil
+        }
+    }
+
     private func applyBackground(_ rawValue: String) {
         let trimmed = rawValue.trimmingCharacters(in: .whitespaces)
         let lower = trimmed.lowercased()
         state.transitionToken += 1
-        state.transitionDuration = 0.35
+        state.transitionDuration = 0.30
 
         if lower == "black" || lower == "#000000" {
             state.backgroundPath = ""
@@ -989,9 +1435,8 @@ final class ONScripterRuntime: VNRuntimeEngine {
             state.backgroundImage = nil
             state.backgroundColorHex = trimmed
         } else {
-            let parsed = ONScripterParser.parseImageTag(trimmed)
             state.backgroundPath = trimmed
-            state.backgroundImage = VNImageLoader.loadImage(from: vfs, path: parsed.path, alphaMode: parsed.alphaMode)
+            state.backgroundImage = loadONSImage(trimmed)
             state.backgroundColorHex = "#000000"
         }
     }
@@ -1020,6 +1465,7 @@ final class ONScripterRuntime: VNRuntimeEngine {
         var combined: [VNSpriteLayer] = []
         combined.append(contentsOf: standingSprites.values)
         combined.append(contentsOf: numberedSprites.values)
+        combined.append(contentsOf: numberedSprites2.values)
         combined.sort { $0.zIndex < $1.zIndex }
         state.sprites = combined
     }
@@ -1030,6 +1476,7 @@ final class ONScripterRuntime: VNRuntimeEngine {
         name = name.lowercased()
         if let targetLine = script.labels[name] {
             pc = targetLine + 1
+            currentLabelName = "*\(name)"
             statementQueue.removeAll()
         }
     }
@@ -1064,7 +1511,6 @@ final class ONScripterRuntime: VNRuntimeEngine {
         if let aliased = numAliases[t.lowercased()] {
             return aliased
         }
-        // Simple binary arithmetic evaluation (+, -, *, /)
         for op in ["+", "-", "*", "/"] {
             if let range = t.range(of: op, options: .backwards), range.lowerBound != t.startIndex {
                 let l = evalInt(String(t[..<range.lowerBound]))
@@ -1081,13 +1527,49 @@ final class ONScripterRuntime: VNRuntimeEngine {
         return 0
     }
 
+    /// Evaluate string expressions including `+` concatenation (e.g. `":a;bg/" + $10 + ".png"`), `stralias`, and `$var`.
     private func evalString(_ expr: String) -> String {
         let t = expr.trimmingCharacters(in: .whitespaces)
+        if t.isEmpty { return "" }
+
+        // Split by top-level `+` outside quotes
+        let parts = splitStringConcat(t)
+        if parts.count > 1 {
+            return parts.map { evalSingleStringAtom($0) }.joined()
+        }
+        return evalSingleStringAtom(t)
+    }
+
+    private func splitStringConcat(_ expr: String) -> [String] {
+        var parts: [String] = []
+        var cur = ""
+        var inQuotes = false
+        for ch in expr {
+            if ch == "\"" {
+                inQuotes.toggle()
+                cur.append(ch)
+            } else if !inQuotes && ch == "+" {
+                parts.append(cur.trimmingCharacters(in: .whitespaces))
+                cur = ""
+            } else {
+                cur.append(ch)
+            }
+        }
+        let tail = cur.trimmingCharacters(in: .whitespaces)
+        if !tail.isEmpty { parts.append(tail) }
+        return parts
+    }
+
+    private func evalSingleStringAtom(_ atom: String) -> String {
+        let t = atom.trimmingCharacters(in: .whitespaces)
         if t.hasPrefix("\"") && t.hasSuffix("\"") && t.count >= 2 {
             return String(t.dropFirst().dropLast())
         }
         if t.hasPrefix("$"), let idx = resolveVarIndex(t) {
             return strVars[idx] ?? ""
+        }
+        if t.hasPrefix("%"), let idx = resolveVarIndex(t) {
+            return String(numVars[idx] ?? 0)
         }
         if let aliased = strAliases[t.lowercased()] {
             return aliased
@@ -1099,20 +1581,35 @@ final class ONScripterRuntime: VNRuntimeEngine {
         onStateChanged?(state)
     }
 
-    private static let knownCommands: Set<String> = [
-        "game", "numalias", "stralias", "defsub", "getparam", "caption", "goto", "gosub",
-        "return", "skip", "mov", "add", "sub", "mul", "div", "mod", "inc", "dec", "rnd",
-        "rnd2", "cmp", "itoa", "itoa2", "atoi", "for", "next", "break", "if", "notif",
-        "bg", "ld", "cl", "lsp", "lsph", "lsp2", "lsph2", "vsp", "msp", "amsp", "csp",
-        "print", "monocro", "nega", "quake", "quakex", "quakey", "erasetextwindow",
-        "textoff", "texton", "br", "click", "bgm", "mp3", "mp3loop", "mp3fadeout",
-        "bgmstop", "stop", "dwave", "dwaveloop", "dwavestop", "wave", "waveloop",
-        "wavestop", "select", "selgosub", "selnum", "btndef", "btnclear", "btn",
-        "spbtn", "exbtn", "btnwait", "btnwait2", "textbtnwait", "reset", "end",
+    private static let ignorableSystemCommands: Set<String> = [
         "setwindow", "setwindow2", "setwindow3", "windowback", "effect", "wait",
         "delay", "rmenu", "menusetwindow", "savenumber", "globalon", "labellog",
         "filelog", "kidokuskip", "clickstr", "linepage", "transmode", "humanz",
-        "locate", "textclear", "savegame", "loadgame", "savetime", "lookbackbutton",
-        "lookbackcolor", "rubyon", "rubyoff", "automode", "autoclick", "menu_automode"
+        "locate", "savegame", "loadgame", "savetime", "lookbackbutton", "lookbackcolor",
+        "rubyon", "rubyoff", "automode", "autoclick", "menu_automode", "nsa", "ns2", "ns3",
+        "saveon", "saveoff", "savename", "menuselectcolor", "menuselectvoice", "selectcolor",
+        "selectvoice", "lookbackvoice", "windoweffect", "effectblank", "effectcut",
+        "effectskip", "defaultfont", "defaultspeed", "textspeed", "underline", "indent",
+        "pretextgosub", "textgosub", "loadgosub", "savefileexist", "setcursor", "abssetcursor",
+        "autoclick", "exbtn_d", "btntime", "btntime2", "bexec", "blt", "ofscpy", "flushout",
+        "getscreenshot", "savescreenshot", "bgmvol", "mp3vol", "sevol", "voicevol", "chvol",
+        "luasub", "systemcall", "intlimit", "dim", "movl", "mov3", "mov4", "mov5", "mov6",
+        "mov7", "mov8", "mov9", "mov10", "waittimer", "bar", "barclear", "prnum", "prnumclear"
     ]
+
+    private static let knownCommands: Set<String> = ignorableSystemCommands.union([
+        "game", "nsadir", "numalias", "stralias", "defsub", "getparam", "caption", "goto", "gosub",
+        "return", "jumpb", "jumpf", "tablegoto", "skip", "mov", "add", "sub", "mul", "div", "mod",
+        "inc", "dec", "rnd", "rnd2", "cmp", "len", "mid", "itoa", "itoa2", "atoi", "resettimer",
+        "gettimer", "getversion", "ispage", "isskip", "for", "next", "break", "if", "notif",
+        "bg", "ld", "cl", "lsp", "lsph", "lsp2", "lsph2", "lsp2add", "lsph2add", "strsp", "strsph",
+        "vsp", "vsp2", "cell", "msp", "amsp", "msp2", "amsp2", "csp", "csp2",
+        "allsphide", "allspresume", "allsp2hide", "allsp2resume",
+        "print", "repaint", "monocro", "nega", "quake", "quakex", "quakey",
+        "erasetextwindow", "textoff", "texton", "textclear", "br", "click",
+        "bgm", "mp3", "mp3loop", "ogg", "oggloop", "mp3fadeout", "bgmfadeout", "bgmstop", "stop",
+        "dwave", "dwaveloop", "dwavestop", "wave", "waveloop", "wavestop",
+        "select", "selgosub", "selnum", "csel", "btndef", "btnclear", "btn", "spbtn", "exbtn",
+        "btnwait", "btnwait2", "textbtnwait", "reset", "end"
+    ])
 }

@@ -108,7 +108,7 @@ struct SettingsView: View {
                         Text("内置就绪").foregroundStyle(.green)
                     }
                     HStack {
-                        Text("ONScripter + NSA/SAR + SPB/LZSS")
+                        Text("ONScripter + NS2/NSA/SAR + SPB/LZSS")
                         Spacer()
                         Text("内置就绪").foregroundStyle(.green)
                     }

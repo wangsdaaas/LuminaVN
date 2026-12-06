@@ -17,22 +17,78 @@ enum VNAlphaMode {
 enum VNImageLoader {
     static let imageExtensions = ["png", "jpg", "jpeg", "bmp", "webp", "tlg", "gif"]
 
-    static func loadImage(from vfs: VirtualFileSystem, path: String, alphaMode: VNAlphaMode = .none) -> UIImage? {
+    static func loadImage(
+        from vfs: VirtualFileSystem,
+        path: String,
+        alphaMode: VNAlphaMode = .none,
+        cellCount: Int = 1,
+        cellIndex: Int = 0
+    ) -> UIImage? {
         guard let rawData = vfs.readFile(path, candidateExtensions: imageExtensions) else {
             return nil
         }
         guard let baseImage = decodeRawImage(rawData) else {
             return nil
         }
+
+        let alphaApplied: UIImage
         switch alphaMode {
         case .none, .copy:
-            return baseImage
+            alphaApplied = baseImage
         case .splitMask:
-            return applySplitAlphaMask(baseImage) ?? baseImage
+            alphaApplied = applySplitAlphaMask(baseImage) ?? baseImage
         case .topLeftKey:
-            return applyCornerColorKey(baseImage, topRight: false) ?? baseImage
+            alphaApplied = applyCornerColorKey(baseImage, topRight: false) ?? baseImage
         case .topRightKey:
-            return applyCornerColorKey(baseImage, topRight: true) ?? baseImage
+            alphaApplied = applyCornerColorKey(baseImage, topRight: true) ?? baseImage
+        }
+
+        if cellCount > 1, let cg = alphaApplied.cgImage, cg.width >= cellCount {
+            let clampedIdx = max(0, min(cellCount - 1, cellIndex))
+            let cellW = cg.width / cellCount
+            let rect = CGRect(x: clampedIdx * cellW, y: 0, width: cellW, height: cg.height)
+            if let cropped = cropImage(alphaApplied, rect: rect) {
+                return cropped
+            }
+        }
+        return alphaApplied
+    }
+
+    static func cropImage(_ image: UIImage, rect: CGRect) -> UIImage? {
+        guard let cg = image.cgImage else { return nil }
+        let bounds = CGRect(x: 0, y: 0, width: cg.width, height: cg.height)
+        let clipped = rect.intersection(bounds)
+        guard !clipped.isEmpty, let sub = cg.cropping(to: clipped) else { return nil }
+        return UIImage(cgImage: sub)
+    }
+
+    static func makeSolidColorImage(width: Int, height: Int, hex: String) -> UIImage? {
+        let w = max(1, min(4096, width))
+        let h = max(1, min(4096, height))
+        let uiColor = uiColorFromHex(hex)
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: w, height: h))
+        return renderer.image { ctx in
+            uiColor.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        }
+    }
+
+    static func makeTextImage(text: String, fontSize: CGFloat = 24, colorHex: String = "#FFFFFF") -> UIImage? {
+        let trimmed = text.trimmingCharacters(in: .newlines)
+        guard !trimmed.isEmpty else { return nil }
+        let font = UIFont.systemFont(ofSize: max(12, min(72, fontSize)), weight: .medium)
+        let color = uiColorFromHex(colorHex)
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: color
+        ]
+        let nsStr = trimmed as NSString
+        let size = nsStr.size(withAttributes: attrs)
+        let padded = CGSize(width: ceil(size.width) + 8, height: ceil(size.height) + 6)
+        guard padded.width > 1, padded.height > 1 else { return nil }
+        let renderer = UIGraphicsImageRenderer(size: padded)
+        return renderer.image { _ in
+            nsStr.draw(at: CGPoint(x: 4, y: 3), withAttributes: attrs)
         }
     }
 
@@ -47,6 +103,19 @@ enum VNImageLoader {
             }
         }
         return UIImage(data: data)
+    }
+
+    private static func uiColorFromHex(_ hex: String) -> UIColor {
+        let cleaned = hex.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
+        var val: UInt64 = 0
+        Scanner(string: cleaned).scanHexInt64(&val)
+        guard cleaned.count == 6 else { return .white }
+        return UIColor(
+            red: CGFloat((val >> 16) & 0xFF) / 255.0,
+            green: CGFloat((val >> 8) & 0xFF) / 255.0,
+            blue: CGFloat(val & 0xFF) / 255.0,
+            alpha: 1.0
+        )
     }
 
     private static func decodeTLG(_ data: Data) -> UIImage? {
@@ -101,7 +170,7 @@ enum VNImageLoader {
         let kg = Int(pixels[keyIdx + 1])
         let kb = Int(pixels[keyIdx + 2])
 
-        for i in stride(from: 0, to: pixels.count, by: 4) {
+        for i in Swift.stride(from: 0, to: pixels.count, by: 4) {
             if abs(Int(pixels[i]) - kr) <= 4 &&
                abs(Int(pixels[i + 1]) - kg) <= 4 &&
                abs(Int(pixels[i + 2]) - kb) <= 4 {
