@@ -45,6 +45,9 @@ clone_if_needed() {
 KRKR_SRC="${WORK_DIR}/src/krkrsdl2"
 clone_if_needed "https://github.com/krkrsdl2/krkrsdl2.git" "main" "${KRKR_SRC}"
 git -C "${KRKR_SRC}" submodule update --init --depth 1 external/krkrz external/simde external/FAudio
+git -C "${KRKR_SRC}/external/krkrz" submodule update --init --depth 1 \
+  external/freetype external/jxrlib external/libjpeg-turbo external/libogg \
+  external/lpng external/onig external/opus external/opusfile
 
 # 2. Clone official krkrsdl2 / uyjulian static-ready commercial plugins (all krkrsdl2 branch)
 PLUG_DIR="${KRKR_SRC}/external/lumina_plugins"
