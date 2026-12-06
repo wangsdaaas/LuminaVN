@@ -84,7 +84,9 @@ struct SettingsView: View {
                     }
 
                     Toggle("游玩时保持屏幕常亮", isOn: $store.settings.keepScreenAwake)
-                    Toggle("显示底部快捷控制栏", isOn: $store.settings.showControlBar)
+                    Toggle("默认全屏铺满显示", isOn: $store.settings.stretchFullscreen)
+                    Toggle("ONS 默认启用虚拟鼠标", isOn: $store.settings.virtualMouseEnabled)
+                    Toggle("显示底部快捷控制栏（KAG3）", isOn: $store.settings.showControlBar)
                 }
 
                 Section("导入游戏指引") {
@@ -103,12 +105,13 @@ struct SettingsView: View {
 
                 Section("引擎内核状态") {
                     HStack {
-                        Text("KiriKiri / KAG3 + XP3 + TLG5/6")
+                        Text("OnscripterYuri 原生 C++ 内核")
                         Spacer()
-                        Text("内置就绪").foregroundStyle(.green)
+                        Text(LuminaOnsYuriBridge.isAvailable() ? "已启用 (Metal + Lua)" : "轻量回退模式")
+                            .foregroundStyle(LuminaOnsYuriBridge.isAvailable() ? .green : .orange)
                     }
                     HStack {
-                        Text("ONScripter + NS2/NSA/SAR + SPB/LZSS")
+                        Text("KiriKiri / KAG3 + XP3 + TLG5/6")
                         Spacer()
                         Text("内置就绪").foregroundStyle(.green)
                     }

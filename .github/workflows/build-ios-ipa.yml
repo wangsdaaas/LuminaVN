@@ -25,11 +25,25 @@ jobs:
           sudo xcode-select -s "$XCODE_APP/Contents/Developer"
           xcodebuild -version
 
-      - name: Fetch stb_vorbis (OGG Vorbis Decoder)
+      - name: Install Build Tools (CMake, Ninja, XcodeGen)
+        run: brew install cmake ninja xcodegen
+
+      - name: Cache OnscripterYuri + SDL2 iOS ARM64 Static Libraries
+        id: cache-onsyuri
+        uses: actions/cache@v4
+        with:
+          path: LuminaVN/Vendor/OnsYuri
+          key: onsyuri-ios-arm64-v1-${{ hashFiles('scripts/build_onsyuri_ios.sh') }}
+
+      - name: Build OnscripterYuri + SDL2 Static Libraries for iOS ARM64
+        if: steps.cache-onsyuri.outputs.cache-hit != 'true'
+        run: bash scripts/build_onsyuri_ios.sh
+
+      - name: Fetch stb_vorbis (for KAG3 OGG Audio Bridge)
         run: |
           mkdir -p LuminaVN/Core/Decoders/ThirdParty
           curl -fsSL https://raw.githubusercontent.com/nothings/stb/master/stb_vorbis.c \
-            -o LuminaVN/Core/Decoders/ThirdParty/stb_vorbis.c || echo "Warning: stb_vorbis fetch skipped; continuing in fallback mode"
+            -o LuminaVN/Core/Decoders/ThirdParty/stb_vorbis.c || echo "Warning: stb_vorbis fetch skipped"
 
       - name: Apply Custom Bundle ID (if provided)
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.bundle_id != '' }}
@@ -37,9 +51,6 @@ jobs:
           CUSTOM_BUNDLE_ID: ${{ inputs.bundle_id }}
         run: |
           sed -i '' "s/PRODUCT_BUNDLE_IDENTIFIER: .*/PRODUCT_BUNDLE_IDENTIFIER: ${CUSTOM_BUNDLE_ID}/" project.yml
-
-      - name: Install XcodeGen
-        run: brew install xcodegen
 
       - name: Generate Xcode Project
         run: xcodegen generate
@@ -63,12 +74,12 @@ jobs:
           mkdir -p build/Payload
           cp -R build/LuminaVN.xcarchive/Products/Applications/LuminaVN.app build/Payload/
           cd build
-          zip -qry LuminaVN-1.1.1-ios-unsigned.ipa Payload
-          ls -lh LuminaVN-1.1.1-ios-unsigned.ipa
+          zip -qry LuminaVN-2.0.0-ios-unsigned.ipa Payload
+          ls -lh LuminaVN-2.0.0-ios-unsigned.ipa
 
       - name: Upload Unsigned IPA Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: LuminaVN-1.1.1-ios-unsigned-ipa
-          path: build/LuminaVN-1.1.1-ios-unsigned.ipa
+          name: LuminaVN-2.0.0-ios-unsigned-ipa
+          path: build/LuminaVN-2.0.0-ios-unsigned.ipa
           retention-days: 30

@@ -294,6 +294,8 @@ struct VNPlayerContainerView: View {
         if let rootURL = store.resolveGameRootURL(for: game) {
             if game.engine == .webVN {
                 WebVNPlayerScreen(game: game, gameRoot: rootURL, store: store, onExit: onExit)
+            } else if game.engine == .onscripter && LuminaOnsYuriBridge.isAvailable() {
+                OnsYuriPlayerScreen(game: game, gameRoot: rootURL, store: store, onExit: onExit)
             } else {
                 NativeVNPlayerView(game: game, gameRoot: rootURL, store: store, onExit: onExit)
             }
@@ -312,6 +314,114 @@ struct VNPlayerContainerView: View {
                 }
             }
         }
+    }
+}
+
+private struct OnsYuriPlayerScreen: View {
+    let game: VNGame
+    let gameRoot: URL
+    @ObservedObject var store: GameLibraryStore
+    let onExit: () -> Void
+
+    @State private var sessionStart = Date()
+    @State private var errorMessage: String?
+    @State private var didLaunch = false
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+
+            if let error = errorMessage {
+                VStack(spacing: 16) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.largeTitle)
+                        .foregroundStyle(.orange)
+                    Text("游戏已停止")
+                        .font(.headline)
+                        .foregroundStyle(.white)
+                    Text(error)
+                        .font(.footnote)
+                        .foregroundStyle(.white.opacity(0.85))
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 360)
+                    Button("返回游戏库") {
+                        finishAndExit()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(LuminaTheme.accent)
+                }
+                .padding(24)
+                .background(LuminaTheme.surface, in: RoundedRectangle(cornerRadius: 18))
+            } else {
+                VStack(spacing: 12) {
+                    ProgressView()
+                        .tint(LuminaTheme.accent)
+                    Text("正在启动 OnscripterYuri 引擎...")
+                        .font(.subheadline)
+                        .foregroundStyle(.white.opacity(0.85))
+                }
+            }
+        }
+        .statusBarHidden(true)
+        .onAppear {
+            guard !didLaunch else { return }
+            didLaunch = true
+            sessionStart = Date()
+            UIApplication.shared.isIdleTimerDisabled = store.settings.keepScreenAwake
+            AppDelegate.applyOrientation(store.settings.playerOrientation)
+
+            // Wait briefly for rotation geometry to settle before SDL2 creates its Metal window
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.30) {
+                launchOnsYuri()
+            }
+        }
+        .onDisappear {
+            VirtualMouseOverlayManager.shared.hide()
+            UIApplication.shared.isIdleTimerDisabled = false
+            AppDelegate.resetToFlexibleOrientation()
+        }
+    }
+
+    private func launchOnsYuri() {
+        let saveDir = store.savesRootURL
+            .appendingPathComponent("OnsYuri_\(game.id.uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: saveDir, withIntermediateDirectories: true)
+
+        let fallbackFont = SystemFontHelper.resolveCJKFallbackFontPath()
+        let stretch = store.settings.stretchFullscreen
+        let useVirtualMouse = store.settings.virtualMouseEnabled
+
+        VirtualMouseOverlayManager.shared.show(
+            initialVirtualMouse: useVirtualMouse,
+            initialStretch: stretch,
+            onExitRequested: {
+                LuminaOnsYuriBridge.requestQuit()
+            }
+        )
+
+        LuminaOnsYuriBridge.launchGame(
+            atPath: gameRoot.path,
+            saveDir: saveDir.path,
+            fallbackFontPath: fallbackFont,
+            encoding: game.encoding.rawValue,
+            stretchFullscreen: stretch
+        ) { err in
+            VirtualMouseOverlayManager.shared.hide()
+            let elapsed = Date().timeIntervalSince(sessionStart)
+            store.recordPlaySession(gameID: game.id, durationSeconds: elapsed)
+            if let err, !err.isEmpty {
+                errorMessage = err
+            } else {
+                finishAndExit()
+            }
+        }
+    }
+
+    private func finishAndExit() {
+        VirtualMouseOverlayManager.shared.hide()
+        UIApplication.shared.isIdleTimerDisabled = false
+        AppDelegate.resetToFlexibleOrientation()
+        onExit()
     }
 }
 
@@ -533,8 +643,15 @@ private struct NativeVNPlayerView: View {
 
     private func stageCanvas(containerSize: CGSize) -> some View {
         let aspect = max(0.5, vm.sceneState.virtualWidth / max(1, vm.sceneState.virtualHeight))
-        let fittedWidth = min(containerSize.width, containerSize.height * aspect)
-        let fittedHeight = fittedWidth / aspect
+        let fittedWidth: CGFloat
+        let fittedHeight: CGFloat
+        if store.settings.stretchFullscreen {
+            fittedWidth = containerSize.width
+            fittedHeight = containerSize.height
+        } else {
+            fittedWidth = min(containerSize.width, containerSize.height * aspect)
+            fittedHeight = fittedWidth / aspect
+        }
         let scaleX = fittedWidth / max(1, vm.sceneState.virtualWidth)
         let scaleY = fittedHeight / max(1, vm.sceneState.virtualHeight)
 

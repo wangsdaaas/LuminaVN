@@ -37,6 +37,28 @@ struct VNSettings: Codable, Equatable {
     var keepScreenAwake: Bool = true
     /// Show virtual shortcut controls overlay
     var showControlBar: Bool = true
+    /// Stretch game canvas to fill entire screen edge-to-edge
+    var stretchFullscreen: Bool = true
+    /// Enable Virtual Mouse trackpad mode by default when launching ONScripter games
+    var virtualMouseEnabled: Bool = true
 
     static let `default` = VNSettings()
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        textSpeedCPS = try c.decodeIfPresent(Double.self, forKey: .textSpeedCPS) ?? 45.0
+        autoPlayDelay = try c.decodeIfPresent(Double.self, forKey: .autoPlayDelay) ?? 2.0
+        bgmVolume = try c.decodeIfPresent(Double.self, forKey: .bgmVolume) ?? 0.85
+        seVolume = try c.decodeIfPresent(Double.self, forKey: .seVolume) ?? 0.90
+        dialogueOpacity = try c.decodeIfPresent(Double.self, forKey: .dialogueOpacity) ?? 0.78
+        fontSize = try c.decodeIfPresent(Double.self, forKey: .fontSize) ?? 18.0
+        defaultEncoding = try c.decodeIfPresent(VNTextEncodingOption.self, forKey: .defaultEncoding) ?? .auto
+        playerOrientation = try c.decodeIfPresent(VNOrientationPreference.self, forKey: .playerOrientation) ?? .landscape
+        keepScreenAwake = try c.decodeIfPresent(Bool.self, forKey: .keepScreenAwake) ?? true
+        showControlBar = try c.decodeIfPresent(Bool.self, forKey: .showControlBar) ?? true
+        stretchFullscreen = try c.decodeIfPresent(Bool.self, forKey: .stretchFullscreen) ?? true
+        virtualMouseEnabled = try c.decodeIfPresent(Bool.self, forKey: .virtualMouseEnabled) ?? true
+    }
 }
