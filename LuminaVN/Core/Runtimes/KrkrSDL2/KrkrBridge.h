@@ -15,6 +15,7 @@ NS_ASSUME_NONNULL_BEGIN
                entryPath:(NSString *)entryPath
                  saveDir:(NSString *)saveDir
        fallbackFontPaths:(NSArray<NSString *> *)fallbackFontPaths
+                encoding:(NSString *)encoding
        stretchFullscreen:(BOOL)stretchFullscreen
            onWindowReady:(void (^ _Nullable)(UIWindow *sdlWindow))onWindowReady
                   onExit:(void (^)(NSString * _Nullable errorMessage))completion;

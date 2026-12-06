@@ -644,6 +644,7 @@ private struct KrkrSDL2PlayerScreen: View {
             entryPath: entryPath,
             saveDir: saveDir.path,
             fallbackFontPaths: fallbackFonts,
+            encoding: game.encoding.rawValue,
             stretchFullscreen: stretch,
             onWindowReady: { sdlWindow in
                 VirtualMouseOverlayManager.shared.attach(

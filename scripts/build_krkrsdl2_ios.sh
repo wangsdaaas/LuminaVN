@@ -5,8 +5,9 @@ set -euo pipefail
 # - libkrkrsdl2common.a (KiriKiri2/Z + TJS2 VM + XP3 + TLG5/6 + PNG/JPEG/JXR + Onig + FreeType wrapper,
 #   linked against LuminaVN's already-built patched libSDL2.a / libfreetype.a / libogg.a / libvorbis.a / libopus.a / -lz)
 # - libFAudio.a (SDL2 32-bit float audio mixer backend)
-# - libkrkrplugins.a (12 static commercial KiriKiri plugins: ncbind, KAGParser, wuvorbis, extrans, wutcwf,
-#   fstat, json, varfile, scriptsEx, saveStruct, csvParser, layerExBTOA)
+# - libkrkrplugins.a (22 static commercial KiriKiri / Kirikiroid2 plugins: ncbind, KAGParser, wuvorbis,
+#   extrans, wutcwf, fstat, json, varfile, scriptsEx, saveStruct, csvParser, layerExBTOA, LuminaXP3Filter,
+#   layerExImage, layerExSave, layerExRaster, shrinkCopy, addFont, win32dialog, getSample, fftgraph, getabout)
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 WORK_DIR="${ROOT_DIR}/.thirdparty_build_krkr"
@@ -64,6 +65,343 @@ clone_if_needed "https://github.com/uyjulian/scriptsEx.git"    "krkrsdl2" "${PLU
 clone_if_needed "https://github.com/uyjulian/saveStruct.git"   "krkrsdl2" "${PLUG_DIR}/saveStruct"
 clone_if_needed "https://github.com/uyjulian/csvParser.git"    "krkrsdl2" "${PLUG_DIR}/csvParser"
 clone_if_needed "https://github.com/uyjulian/layerExBTOA.git"  "krkrsdl2" "${PLUG_DIR}/layerExBTOA"
+
+# 2b. Sparse-clone 9 additional portable MIT-licensed Kirikiroid2 plugins from DrFlyingPig/krkr-ns
+KRKRNS_DIR="${PLUG_DIR}/krkr_ns_plugins"
+if [ ! -d "${KRKRNS_DIR}" ]; then
+  echo "==> Sparse-cloning portable Kirikiroid2 plugins from DrFlyingPig/krkr-ns (MIT)"
+  git clone --depth 1 --filter=blob:none --sparse --branch main https://github.com/DrFlyingPig/krkr-ns.git "${KRKRNS_DIR}"
+  git -C "${KRKRNS_DIR}" sparse-checkout set \
+    krkrsdl2/src/plugins/layereximage \
+    krkrsdl2/src/plugins/layerexsave \
+    krkrsdl2/src/plugins/layerexraster \
+    krkrsdl2/src/plugins/shrinkcopy \
+    krkrsdl2/src/plugins/addfont \
+    krkrsdl2/src/plugins/win32dialog \
+    krkrsdl2/src/plugins/getsample \
+    krkrsdl2/src/plugins/fftgraph \
+    krkrsdl2/src/plugins/getabout
+fi
+
+# 2c. Write LuminaXP3Filter.cpp (Kirikiroid2 xp3filter.tjs + CBinaryAccessor + Storages.setXP3ArchiveExtractionFilter)
+cat > "${PLUG_DIR}/LuminaXP3Filter.cpp" <<'EOF'
+#include "tjsCommHead.h"
+#include "tjs.h"
+#include "tjsObject.h"
+#include "tjsNative.h"
+#include "tjsHashSearch.h"
+#include "tjsDebug.h"
+#include "XP3Archive.h"
+#include "StorageIntf.h"
+#include "StorageImpl.h"
+#include "TextStream.h"
+#include "SysInitIntf.h"
+#include "SystemIntf.h"
+#include "DebugIntf.h"
+#include <cstdint>
+#include <cstring>
+#include <mutex>
+#include <string>
+
+// Thread-local current in-archive filename passed from XP3Archive.cpp before extraction filter call
+static thread_local tjs_string g_lumina_tls_xp3_filename;
+
+void lumina_xp3_set_current_filename(const tjs_char *name)
+{
+	g_lumina_tls_xp3_filename = name ? name : TJS_W("");
+}
+
+// Kirikiroid2-compatible binary buffer accessor exposed to xp3filter.tjs callbacks
+class LuminaBinaryAccessor : public tTJSDispatch
+{
+	unsigned char *m_buff;
+	unsigned int m_length;
+	unsigned int m_curPos;
+
+public:
+	LuminaBinaryAccessor(unsigned char *buff, unsigned int len)
+		: m_buff(buff), m_length(len), m_curPos(0)
+	{}
+
+	tjs_error TJS_INTF_METHOD IsValid(tjs_uint32 flag, const tjs_char *membername, tjs_uint32 *hint, iTJSDispatch2 *objthis) override
+	{
+		return m_buff ? TJS_S_TRUE : TJS_S_FALSE;
+	}
+
+	tjs_error TJS_INTF_METHOD Invalidate(tjs_uint32 flag, const tjs_char *membername, tjs_uint32 *hint, iTJSDispatch2 *objthis) override
+	{
+		m_buff = nullptr;
+		return TJS_S_OK;
+	}
+
+	tjs_error TJS_INTF_METHOD GetCount(tjs_int *result, const tjs_char *membername, tjs_uint32 *hint, iTJSDispatch2 *objthis) override
+	{
+		if (membername) return TJS_E_MEMBERNOTFOUND;
+		if (result) *result = (tjs_int)m_length;
+		return TJS_S_OK;
+	}
+
+	tjs_error TJS_INTF_METHOD PropGetByNum(tjs_uint32 flag, tjs_int num, tTJSVariant *result, iTJSDispatch2 *objthis) override
+	{
+		tjs_int64 idx = (tjs_int64)num + (tjs_int64)m_curPos;
+		if (!m_buff || idx < 0 || idx >= (tjs_int64)m_length) return TJS_E_MEMBERNOTFOUND;
+		if (result) *result = (tjs_int32)m_buff[idx];
+		return TJS_S_OK;
+	}
+
+	tjs_error TJS_INTF_METHOD PropSetByNum(tjs_uint32 flag, tjs_int num, const tTJSVariant *param, iTJSDispatch2 *objthis) override
+	{
+		tjs_int64 idx = (tjs_int64)num + (tjs_int64)m_curPos;
+		if (!m_buff || idx < 0 || idx >= (tjs_int64)m_length) return TJS_E_MEMBERNOTFOUND;
+		m_buff[idx] = (unsigned char)param->AsInteger();
+		return TJS_S_OK;
+	}
+
+	tjs_error TJS_INTF_METHOD OperationByNum(tjs_uint32 flag, tjs_int num, tTJSVariant *result, const tTJSVariant *param, iTJSDispatch2 *objthis) override
+	{
+		tjs_int64 idx = (tjs_int64)num + (tjs_int64)m_curPos;
+		if (!m_buff || idx < 0 || idx >= (tjs_int64)m_length) return TJS_E_MEMBERNOTFOUND;
+		unsigned char opnum = param ? (unsigned char)param->AsInteger() : 0;
+		switch (flag & TJS_OP_MASK) {
+		case TJS_OP_BAND: m_buff[idx] &= opnum; break;
+		case TJS_OP_BOR:  m_buff[idx] |= opnum; break;
+		case TJS_OP_BXOR: m_buff[idx] ^= opnum; break;
+		case TJS_OP_SUB:  m_buff[idx] -= opnum; break;
+		case TJS_OP_ADD:  m_buff[idx] += opnum; break;
+		case TJS_OP_MOD:  if (opnum) m_buff[idx] %= opnum; break;
+		case TJS_OP_DIV:  if ((signed char)opnum) m_buff[idx] = (unsigned char)((signed char)m_buff[idx] / (signed char)opnum); break;
+		case TJS_OP_IDIV: if (opnum) m_buff[idx] /= opnum; break;
+		case TJS_OP_MUL:  m_buff[idx] *= opnum; break;
+		case TJS_OP_LOR:  m_buff[idx] = (m_buff[idx] || opnum) ? 1 : 0; break;
+		case TJS_OP_LAND: m_buff[idx] = (m_buff[idx] && opnum) ? 1 : 0; break;
+		case TJS_OP_SAR:  m_buff[idx] = (unsigned char)((signed char)m_buff[idx] >> opnum); break;
+		case TJS_OP_SAL:  m_buff[idx] <<= opnum; break;
+		case TJS_OP_SR:   m_buff[idx] >>= opnum; break;
+		case TJS_OP_INC:  m_buff[idx]++; break;
+		case TJS_OP_DEC:  m_buff[idx]--; break;
+		default: return TJS_E_NOTIMPL;
+		}
+		if (result) *result = (tjs_int32)m_buff[idx];
+		return TJS_S_OK;
+	}
+
+	tjs_error TJS_INTF_METHOD PropGet(tjs_uint32 flag, const tjs_char *membername, tjs_uint32 *hint, tTJSVariant *result, iTJSDispatch2 *objthis) override
+	{
+		if (!membername) return TJS_E_NOTIMPL;
+		if (!TJS_strcmp(membername, TJS_W("count")) || !TJS_strcmp(membername, TJS_W("size"))) {
+			if (result) *result = (tjs_int64)m_length;
+			return TJS_S_OK;
+		}
+		if (!TJS_strcmp(membername, TJS_W("ptr"))) {
+			if (result) *result = (tjs_int64)m_curPos;
+			return TJS_S_OK;
+		}
+		if (result) result->Clear();
+		return TJS_S_OK;
+	}
+
+	tjs_error TJS_INTF_METHOD PropSet(tjs_uint32 flag, const tjs_char *membername, tjs_uint32 *hint, const tTJSVariant *param, iTJSDispatch2 *objthis) override
+	{
+		if (!membername) return TJS_E_NOTIMPL;
+		if (!TJS_strcmp(membername, TJS_W("ptr"))) {
+			tjs_int64 v = param ? param->AsInteger() : 0;
+			if (v < 0) v = 0;
+			m_curPos = (unsigned int)v;
+			return TJS_S_OK;
+		}
+		return TJS_E_NOTIMPL;
+	}
+
+	tjs_error TJS_INTF_METHOD Operation(tjs_uint32 flag, const tjs_char *membername, tjs_uint32 *hint, tTJSVariant *result, const tTJSVariant *param, iTJSDispatch2 *objthis) override
+	{
+		if (membername && TJS_strcmp(membername, TJS_W("ptr")) != 0) return TJS_E_NOTIMPL;
+		tjs_int64 delta = param ? param->AsInteger() : 0;
+		switch (flag & TJS_OP_MASK) {
+		case TJS_OP_ADD: m_curPos = (unsigned int)((tjs_int64)m_curPos + delta); break;
+		case TJS_OP_SUB: m_curPos = (unsigned int)((tjs_int64)m_curPos - delta); break;
+		case TJS_OP_INC: ++m_curPos; break;
+		case TJS_OP_DEC: --m_curPos; break;
+		default: return TJS_E_NOTIMPL;
+		}
+		if (result) *result = (tjs_int64)m_curPos;
+		return TJS_S_OK;
+	}
+
+	tjs_error TJS_INTF_METHOD FuncCall(tjs_uint32 flag, const tjs_char *membername, tjs_uint32 *hint, tTJSVariant *result, tjs_int numparams, tTJSVariant **param, iTJSDispatch2 *objthis) override
+	{
+		if (!membername || !m_buff) return TJS_E_NOTIMPL;
+		if (numparams < 3) return TJS_E_BADPARAMCOUNT;
+		tjs_int64 start = (tjs_int64)m_curPos + param[0]->AsInteger();
+		tjs_int64 len = param[1]->AsInteger();
+		unsigned char val = (unsigned char)param[2]->AsInteger();
+		if (start < 0) { len += start; start = 0; }
+		if (len <= 0 || start >= (tjs_int64)m_length) return TJS_S_OK;
+		if (start + len > (tjs_int64)m_length) len = (tjs_int64)m_length - start;
+
+		unsigned char *buf = m_buff + start;
+		if (!TJS_strcmp(membername, TJS_W("xor"))) {
+			unsigned char *pend = buf + len;
+			if (len > 32) {
+				int pre = (int)((unsigned char *)((((uintptr_t)buf) + 7) & ~(uintptr_t)7) - buf);
+				for (int i = 0; i < pre; i++) *(buf++) ^= val;
+				uint64_t k = val;
+				k |= k << 8; k |= k << 16; k |= k << 32;
+				unsigned char *vecEnd = (unsigned char *)(((uintptr_t)pend) & ~(uintptr_t)7);
+				while (buf < vecEnd) {
+					*(uint64_t *)buf ^= k;
+					buf += 8;
+				}
+			}
+			while (buf < pend) *(buf++) ^= val;
+			return TJS_S_OK;
+		}
+		if (!TJS_strcmp(membername, TJS_W("add"))) {
+			for (tjs_int64 i = 0; i < len; ++i) buf[i] += val;
+			return TJS_S_OK;
+		}
+		if (!TJS_strcmp(membername, TJS_W("sub"))) {
+			for (tjs_int64 i = 0; i < len; ++i) buf[i] -= val;
+			return TJS_S_OK;
+		}
+		if (!TJS_strcmp(membername, TJS_W("and"))) {
+			for (tjs_int64 i = 0; i < len; ++i) buf[i] &= val;
+			return TJS_S_OK;
+		}
+		if (!TJS_strcmp(membername, TJS_W("or"))) {
+			for (tjs_int64 i = 0; i < len; ++i) buf[i] |= val;
+			return TJS_S_OK;
+		}
+		return TJS_E_NOTIMPL;
+	}
+};
+
+static std::mutex g_lumina_xp3_mtx;
+static tTJS *g_lumina_xp3_engine = nullptr;
+static tTJSVariantClosure g_lumina_xp3_decoder(nullptr);
+static tTJSVariantClosure g_lumina_xp3_content_filter(nullptr);
+static bool g_lumina_xp3_loaded = false;
+
+static void TVP_tTVPXP3ArchiveExtractionFilter_CONVENTION
+lumina_xp3_extraction_filter(tTVPXP3ExtractionFilterInfo *info)
+{
+	if (!info || info->SizeOfSelf != sizeof(tTVPXP3ExtractionFilterInfo)) return;
+	std::lock_guard<std::mutex> lk(g_lumina_xp3_mtx);
+	if (!g_lumina_xp3_decoder.Object) return;
+
+	tTJSVariant vHash((tjs_int64)info->FileHash);
+	tTJSVariant vOffset((tjs_int64)info->Offset);
+	LuminaBinaryAccessor *acc = new LuminaBinaryAccessor((unsigned char *)info->Buffer, info->BufferSize);
+	tTJSVariant vBuf(acc);
+	acc->Release();
+	tTJSVariant vLen((tjs_int64)info->BufferSize);
+	tTJSVariant vName(ttstr(g_lumina_tls_xp3_filename));
+	tTJSVariant *vars[5] = { &vHash, &vOffset, &vBuf, &vLen, &vName };
+
+	try {
+		g_lumina_xp3_decoder.FuncCall(0, nullptr, nullptr, nullptr, 5, vars, nullptr);
+	} catch (...) {
+		// Never crash background image/audio loader thread on filter script error
+	}
+}
+
+void lumina_xp3_set_extraction_filter_variant(const tTJSVariant *param)
+{
+	std::lock_guard<std::mutex> lk(g_lumina_xp3_mtx);
+	if (g_lumina_xp3_decoder.Object) {
+		g_lumina_xp3_decoder.Release();
+		g_lumina_xp3_decoder = tTJSVariantClosure(nullptr);
+	}
+	if (param && param->Type() == tvtObject && param->AsObjectNoAddRef() != nullptr) {
+		g_lumina_xp3_decoder = param->AsObjectClosure();
+		TVPSetXP3ArchiveExtractionFilter(lumina_xp3_extraction_filter);
+	} else {
+		TVPSetXP3ArchiveExtractionFilter(nullptr);
+	}
+}
+
+void lumina_xp3_set_content_filter_variant(const tTJSVariant *param)
+{
+	std::lock_guard<std::mutex> lk(g_lumina_xp3_mtx);
+	if (g_lumina_xp3_content_filter.Object) {
+		g_lumina_xp3_content_filter.Release();
+		g_lumina_xp3_content_filter = tTJSVariantClosure(nullptr);
+	}
+	if (param && param->Type() == tvtObject && param->AsObjectNoAddRef() != nullptr) {
+		g_lumina_xp3_content_filter = param->AsObjectClosure();
+	}
+}
+
+void lumina_krkr_reset_xp3filter(void)
+{
+	std::lock_guard<std::mutex> lk(g_lumina_xp3_mtx);
+	TVPSetXP3ArchiveExtractionFilter(nullptr);
+	if (g_lumina_xp3_decoder.Object) {
+		g_lumina_xp3_decoder.Release();
+		g_lumina_xp3_decoder = tTJSVariantClosure(nullptr);
+	}
+	if (g_lumina_xp3_content_filter.Object) {
+		g_lumina_xp3_content_filter.Release();
+		g_lumina_xp3_content_filter = tTJSVariantClosure(nullptr);
+	}
+	if (g_lumina_xp3_engine) {
+		g_lumina_xp3_engine->Shutdown();
+		g_lumina_xp3_engine->Release();
+		g_lumina_xp3_engine = nullptr;
+	}
+	g_lumina_xp3_loaded = false;
+}
+
+void lumina_krkr_load_xp3filter(void)
+{
+	if (g_lumina_xp3_loaded) return;
+	g_lumina_xp3_loaded = true;
+
+	ttstr path = TVPGetAppPath() + TJS_W("xp3filter.tjs");
+	if (!TVPIsExistentStorageNoSearch(path)) {
+		return;
+	}
+
+	TVPAddImportantLog(ttstr(TJS_W("(info) Loading Kirikiroid2 XP3 decryption filter : ")) + path);
+	ttstr scriptContent;
+	iTJSTextReadStream *stream = nullptr;
+	try {
+		stream = TVPCreateTextStreamForRead(path, TJS_W(""));
+		stream->Read(scriptContent, 0);
+		stream->Destruct();
+		stream = nullptr;
+	} catch (...) {
+		if (stream) stream->Destruct();
+		TVPAddImportantLog(TJS_W("(warn) Failed reading xp3filter.tjs"));
+		return;
+	}
+
+	if (scriptContent.IsEmpty()) return;
+
+	{
+		std::lock_guard<std::mutex> lk(g_lumina_xp3_mtx);
+		g_lumina_xp3_engine = new tTJS();
+		iTJSDispatch2 *global = g_lumina_xp3_engine->GetGlobalNoAddRef();
+		auto regObj = [global](const tjs_char *name, iTJSDispatch2 *dsp) {
+			tTJSVariant val(dsp);
+			dsp->Release();
+			global->PropSet(TJS_MEMBERENSURE | TJS_IGNOREPROP, name, nullptr, &val, global);
+		};
+		regObj(TJS_W("Debug"), TVPCreateNativeClass_Debug());
+		regObj(TJS_W("System"), TVPCreateNativeClass_System());
+		regObj(TJS_W("Storages"), TVPCreateNativeClass_Storages());
+	}
+
+	// Lock is released while ExecScript runs because xp3filter.tjs calls Storages.setXP3ArchiveExtractionFilter
+	try {
+		g_lumina_xp3_engine->ExecScript(scriptContent, nullptr, nullptr, &path);
+		TVPAddImportantLog(TJS_W("(info) Kirikiroid2 xp3filter.tjs initialized successfully."));
+	} catch (const eTJS &e) {
+		TVPAddImportantLog(ttstr(TJS_W("(error) xp3filter.tjs error: ")) + e.GetMessage());
+	} catch (...) {
+		TVPAddImportantLog(TJS_W("(error) xp3filter.tjs threw unknown exception."));
+	}
+}
+EOF
 
 # 3. Write clean C bridge header (shared between krkrsdl2common and Objective-C++ KrkrBridge.mm)
 cat > "${OUT_INC}/LuminaKrkrHooks.h" <<'EOF'
@@ -222,7 +560,7 @@ set(BUILD_SHARED_LIBS OFF CACHE BOOL "Intentionally disabled for FAudio: Build s
     old_entry = '''list(APPEND KRKRSDL2_SRC
 \tsrc/core/sdl2/SDLEntrypoint.cpp
 )'''
-    new_plugins_and_entry = f'''# LuminaVN: static built-in commercial KiriKiri plugins library (linked with -force_load)
+    new_plugins_and_entry = f'''# LuminaVN: static built-in commercial KiriKiri / Kirikiroid2 plugins library (linked with -force_load)
 set(KRKRPLUGINS_SRC
 \texternal/lumina_plugins/ncbind/ncbind.cpp
 \texternal/lumina_plugins/KAGParser/KAGParser.cpp
@@ -243,6 +581,16 @@ set(KRKRPLUGINS_SRC
 \texternal/lumina_plugins/saveStruct/Main.cpp
 \texternal/lumina_plugins/csvParser/Main.cpp
 \texternal/lumina_plugins/layerExBTOA/Main.cpp
+\texternal/lumina_plugins/LuminaXP3Filter.cpp
+\texternal/lumina_plugins/krkr_ns_plugins/krkrsdl2/src/plugins/layereximage/LayerExImage.cpp
+\texternal/lumina_plugins/krkr_ns_plugins/krkrsdl2/src/plugins/layerexsave/LayerExSave.cpp
+\texternal/lumina_plugins/krkr_ns_plugins/krkrsdl2/src/plugins/layerexraster/LayerExRaster.cpp
+\texternal/lumina_plugins/krkr_ns_plugins/krkrsdl2/src/plugins/shrinkcopy/ShrinkCopy.cpp
+\texternal/lumina_plugins/krkr_ns_plugins/krkrsdl2/src/plugins/addfont/AddFont.cpp
+\texternal/lumina_plugins/krkr_ns_plugins/krkrsdl2/src/plugins/win32dialog/Win32Dialog.cpp
+\texternal/lumina_plugins/krkr_ns_plugins/krkrsdl2/src/plugins/getsample/GetSample.cpp
+\texternal/lumina_plugins/krkr_ns_plugins/krkrsdl2/src/plugins/fftgraph/FftGraph.cpp
+\texternal/lumina_plugins/krkr_ns_plugins/krkrsdl2/src/plugins/getabout/GetAbout.cpp
 )
 add_library(krkrplugins STATIC ${{KRKRPLUGINS_SRC}})
 set_target_properties(krkrplugins PROPERTIES C_STANDARD 11 CXX_STANDARD 14)
@@ -256,6 +604,8 @@ target_include_directories(krkrplugins PRIVATE
 \texternal/lumina_plugins/KAGParser
 \texternal/lumina_plugins/wuvorbis/external/vorbis/include
 \texternal/lumina_plugins/SamplePlugin/extrans
+\texternal/lumina_plugins/krkr_ns_plugins/krkrsdl2/src/plugins/layereximage
+\texternal/lumina_plugins/krkr_ns_plugins/krkrsdl2/src/plugins/layerexraster
 )
 
 list(APPEND KRKRSDL2_SRC
@@ -538,26 +888,44 @@ static void lumina_krkr_append_log(const char *line) {
 \tstd::lock_guard<std::mutex> lk(g_lumina_krkr_log_mtx);
 \tg_lumina_krkr_log.append(line);
 \tg_lumina_krkr_log.push_back('\\n');
-\tif (g_lumina_krkr_log.size() > 3500) {
-\t\tg_lumina_krkr_log.erase(0, g_lumina_krkr_log.size() - 3500);
+\tif (g_lumina_krkr_log.size() > 12000) {
+\t\tg_lumina_krkr_log.erase(0, g_lumina_krkr_log.size() - 12000);
+\t}
+}
+
+void lumina_krkr_record_error(const char *msg) {
+\tif (!msg || !msg[0]) return;
+\tstd::lock_guard<std::mutex> lk(g_lumina_krkr_log_mtx);
+\tif (!g_lumina_krkr_last_error.empty()) g_lumina_krkr_last_error.push_back('\\n');
+\tg_lumina_krkr_last_error.append(msg);
+\tif (g_lumina_krkr_last_error.size() > 6000) {
+\t\tg_lumina_krkr_last_error.erase(0, g_lumina_krkr_last_error.size() - 6000);
 \t}
 }
 
 extern "C" void lumina_krkr_get_last_error(char *buf, int cap) {
 \tif (!buf || cap <= 0) return;
 \tstd::lock_guard<std::mutex> lk(g_lumina_krkr_log_mtx);
-\tsize_t n = g_lumina_krkr_last_error.size();
-\tif (n >= (size_t)cap) n = (size_t)cap - 1;
-\tmemcpy(buf, g_lumina_krkr_last_error.data(), n);
+\tsize_t total = g_lumina_krkr_last_error.size();
+\tsize_t maxn = (size_t)cap - 1;
+\tsize_t start = (total > maxn) ? (total - maxn) : 0;
+\tsize_t n = total - start;
+\tmemcpy(buf, g_lumina_krkr_last_error.data() + start, n);
 \tbuf[n] = '\\0';
 }
 
 extern "C" void lumina_krkr_get_recent_log(char *buf, int cap) {
 \tif (!buf || cap <= 0) return;
 \tstd::lock_guard<std::mutex> lk(g_lumina_krkr_log_mtx);
-\tsize_t n = g_lumina_krkr_log.size();
-\tif (n >= (size_t)cap) n = (size_t)cap - 1;
-\tmemcpy(buf, g_lumina_krkr_log.data(), n);
+\tsize_t total = g_lumina_krkr_log.size();
+\tsize_t maxn = (size_t)cap - 1;
+\tsize_t start = (total > maxn) ? (total - maxn) : 0;
+\t// Avoid slicing in the middle of a UTF-8 multi-byte character
+\twhile (start > 0 && start < total && (((unsigned char)g_lumina_krkr_log[start]) & 0xC0) == 0x80) {
+\t\tstart++;
+\t}
+\tsize_t n = total - start;
+\tmemcpy(buf, g_lumina_krkr_log.data() + start, n);
 \tbuf[n] = '\\0';
 }'''
     assert old_inc in txt, "#include <SDL.h> not found in Application.cpp"
@@ -588,15 +956,384 @@ extern "C" void lumina_krkr_get_recent_log(char *buf, int cap) {
 \t}'''
     new_se = '''\tif (TVPUtf16ToUtf8(e_utf8, e_utf16))
 \t{
-\t\tstd::lock_guard<std::mutex> lk(g_lumina_krkr_log_mtx);
-\t\tif (!g_lumina_krkr_last_error.empty()) g_lumina_krkr_last_error.push_back('\\n');
-\t\tg_lumina_krkr_last_error.append(e_utf8);
+\t\tlumina_krkr_record_error(e_utf8.c_str());
 \t}
 \tTVPTerminateAsync(1);'''
     assert old_se in txt, "ShowException SDL_ShowSimpleMessageBox not found in Application.cpp"
     txt = txt.replace(old_se, new_se, 1)
     write_lf(p, txt)
-    print("Patched Application.cpp (dynamic iOS ExePath, live log capture, non-blocking ShowException).")
+    print("Patched Application.cpp (dynamic iOS ExePath, tail log capture, non-blocking ShowException).")
+
+# -----------------------------------------------------------------------------
+# I2. Patch src/core/environ/sdl2/Application.h:
+#     Capture Application::MessageDlg (called by TVPShowScriptException) into g_lumina_krkr_last_error
+#     instead of blocking/failing SDL_ShowSimpleMessageBox on iOS!
+# -----------------------------------------------------------------------------
+p, txt = read_lf('src/core/environ/sdl2/Application.h')
+if 'lumina_krkr_record_error' not in txt:
+    old_mdlg = '''\tstatic inline int MessageDlg( const tjs_string& string, const tjs_string& caption, int type, int button ) {
+#if 0
+\t\treturn ::MessageBox( nullptr, string.c_str(), caption.c_str(), type|button  );
+#endif
+\t\ttjs_string s_utf16 = string;
+\t\tstd::string s_utf8;
+\t\ttjs_string c_utf16 = caption;
+\t\tstd::string c_utf8;
+\t\tif (TVPUtf16ToUtf8(s_utf8, s_utf16) && TVPUtf16ToUtf8(c_utf8, c_utf16))
+\t\t{
+\t\t\treturn SDL_ShowSimpleMessageBox(type, c_utf8.c_str(), s_utf8.c_str(), nullptr);
+\t\t}
+\t\treturn 0;
+\t}'''
+    new_mdlg = '''\tstatic inline int MessageDlg( const tjs_string& string, const tjs_string& caption, int type, int button ) {
+\t\textern void lumina_krkr_record_error(const char *msg);
+\t\ttjs_string s_utf16 = string;
+\t\tstd::string s_utf8;
+\t\tif (TVPUtf16ToUtf8(s_utf8, s_utf16))
+\t\t{
+\t\t\tlumina_krkr_record_error(s_utf8.c_str());
+\t\t}
+\t\treturn 0;
+\t}'''
+    assert old_mdlg in txt, "MessageDlg block not found in Application.h"
+    txt = txt.replace(old_mdlg, new_mdlg, 1)
+    write_lf(p, txt)
+    print("Patched Application.h (capture MessageDlg script exceptions into g_lumina_krkr_last_error).")
+
+# -----------------------------------------------------------------------------
+# I3. Patch external/krkrz/base/XP3Archive.cpp:
+#     Pass current in-archive filename to LuminaXP3Filter before invoking TVPXP3ArchiveExtractionFilter
+# -----------------------------------------------------------------------------
+p, txt = read_lf('external/krkrz/base/XP3Archive.cpp')
+if 'lumina_xp3_set_current_filename' not in txt:
+    old_ef = '''\t\t// execute filter (for encryption method)
+\t\tif(TVPXP3ArchiveExtractionFilter)
+\t\t{
+\t\t\ttTVPXP3ExtractionFilterInfo info(CurPos, (tjs_uint8*)buffer + write_size,
+\t\t\t\tone_size, Owner->GetFileHash(StorageIndex));
+\t\t\tTVPXP3ArchiveExtractionFilter
+\t\t\t\t( (tTVPXP3ExtractionFilterInfo*) &info );
+\t\t}'''
+    new_ef = '''\t\t// execute filter (for encryption method)
+\t\tif(TVPXP3ArchiveExtractionFilter)
+\t\t{
+\t\t\textern void lumina_xp3_set_current_filename(const tjs_char *name);
+\t\t\tlumina_xp3_set_current_filename(Owner->GetName(StorageIndex).c_str());
+\t\t\ttTVPXP3ExtractionFilterInfo info(CurPos, (tjs_uint8*)buffer + write_size,
+\t\t\t\tone_size, Owner->GetFileHash(StorageIndex));
+\t\t\tTVPXP3ArchiveExtractionFilter
+\t\t\t\t( (tTVPXP3ExtractionFilterInfo*) &info );
+\t\t}'''
+    assert old_ef in txt, "TVPXP3ArchiveExtractionFilter block not found in XP3Archive.cpp"
+    txt = txt.replace(old_ef, new_ef, 1)
+    write_lf(p, txt)
+    print("Patched XP3Archive.cpp (pass in-archive filename to xp3filter).")
+
+# -----------------------------------------------------------------------------
+# I4. Patch external/krkrz/base/TextStream.cpp:
+#     Full UTF-8 / CP932 (Shift-JIS) / GB18030 (GBK) multi-encoding support via Apple iconv
+#     with automatic fallback so non-BOM Shift-JIS & GBK scripts never throw NarrowToWide errors!
+# -----------------------------------------------------------------------------
+p, txt = read_lf('external/krkrz/base/TextStream.cpp')
+if 'lumina_iconv_convert' not in txt:
+    old_tinc = '#include "CharacterSet.h"'
+    new_tinc = '''#include "CharacterSet.h"
+#include <iconv.h>
+#include <errno.h>
+#include <vector>
+
+static bool lumina_iconv_convert(const char *from_code, const char *src, size_t src_len, std::vector<tjs_char> &out, bool lossy)
+{
+\ticonv_t cd = iconv_open("UTF-16LE", from_code);
+\tif (cd == (iconv_t)-1) return false;
+\tout.clear();
+\tout.resize(src_len + 16);
+\tchar *inbuf = const_cast<char *>(src);
+\tsize_t inleft = src_len;
+\tsize_t out_chars = 0;
+\twhile (inleft > 0) {
+\t\tif (out_chars + 16 >= out.size()) {
+\t\t\tout.resize(out.size() * 2 + 64);
+\t\t}
+\t\tchar *outbuf = reinterpret_cast<char *>(out.data() + out_chars);
+\t\tsize_t outleft = (out.size() - out_chars) * sizeof(tjs_char);
+\t\tsize_t before = outleft;
+\t\tsize_t res = iconv(cd, &inbuf, &inleft, &outbuf, &outleft);
+\t\tout_chars += (before - outleft) / sizeof(tjs_char);
+\t\tif (res == (size_t)-1) {
+\t\t\tif (errno == E2BIG) {
+\t\t\t\tcontinue;
+\t\t\t}
+\t\t\tif (!lossy) {
+\t\t\t\ticonv_close(cd);
+\t\t\t\treturn false;
+\t\t\t}
+\t\t\tif (out_chars + 4 >= out.size()) out.resize(out.size() * 2 + 16);
+\t\t\tout[out_chars++] = (tjs_char)'?';
+\t\t\tinbuf++;
+\t\t\tinleft--;
+\t\t}
+\t}
+\ticonv_close(cd);
+\tout.resize(out_chars);
+\treturn true;
+}'''
+    assert old_tinc in txt, "#include CharacterSet.h not found in TextStream.cpp"
+    txt = txt.replace(old_tinc, new_tinc, 1)
+
+    old_mbcs = '''\t\t\t\t\t// ansi/mbcs
+\t\t\t\t\t// read whole and hold it
+\t\t\t\t\tStream->SetPosition(ofs);
+\t\t\t\t\ttjs_uint size = (tjs_uint)(Stream->GetSize());
+\t\t\t\t\ttjs_uint8 *nbuf = new tjs_uint8[size + 1];
+\t\t\t\t\ttry
+\t\t\t\t\t{
+\t\t\t\t\t\tStream->ReadBuffer(nbuf, size);
+\t\t\t\t\t\tnbuf[size] = 0; // terminater
+\t\t\t\t\t\tif( encoding == TJS_W("UTF-8") ) {
+\t\t\t\t\t\t\tBufferLen = TVPUtf8ToWideCharString((const char*)nbuf, NULL);
+\t\t\t\t\t\t\tif(BufferLen == (size_t)-1) TVPThrowExceptionMessage(TJSNarrowToWideConversionError);
+\t\t\t\t\t\t\tBuffer = new tjs_char [ BufferLen +1];
+\t\t\t\t\t\t\tTVPUtf8ToWideCharString((const char*)nbuf, Buffer);
+\t\t\t\t\t\t} else if( encoding == TJS_W("Shift_JIS") ) {
+\t\t\t\t\t\t\tBufferLen = TJS_narrowtowidelen((tjs_nchar*)nbuf);
+\t\t\t\t\t\t\tif(BufferLen == (size_t)-1) TVPThrowExceptionMessage(TJSNarrowToWideConversionError);
+\t\t\t\t\t\t\tBuffer = new tjs_char [ BufferLen +1];
+\t\t\t\t\t\t\tTJS_narrowtowide(Buffer, (tjs_nchar*)nbuf, BufferLen);
+\t\t\t\t\t\t} else {
+\t\t\t\t\t\t\tTVPThrowExceptionMessage(TVPUnsupportedEncoding, encoding);
+\t\t\t\t\t\t}
+\t\t\t\t\t}'''
+    new_mbcs = '''\t\t\t\t\t// ansi/mbcs (LuminaVN smart UTF-8 / CP932 Shift-JIS / GB18030 GBK decoder)
+\t\t\t\t\tStream->SetPosition(ofs);
+\t\t\t\t\ttjs_uint size = (tjs_uint)(Stream->GetSize() > ofs ? (Stream->GetSize() - ofs) : 0);
+\t\t\t\t\ttjs_uint8 *nbuf = new tjs_uint8[size + 1];
+\t\t\t\t\ttry
+\t\t\t\t\t{
+\t\t\t\t\t\tif (size > 0) Stream->ReadBuffer(nbuf, size);
+\t\t\t\t\t\tnbuf[size] = 0;
+\t\t\t\t\t\tttstr encLower = encoding;
+\t\t\t\t\t\tencLower.ToLowerCase();
+\t\t\t\t\t\tstd::vector<tjs_char> decoded;
+\t\t\t\t\t\tbool ok = false;
+
+\t\t\t\t\t\tif (encLower == TJS_W("gbk") || encLower == TJS_W("gb18030") || encLower == TJS_W("gb2312") || encLower == TJS_W("cp936")) {
+\t\t\t\t\t\t\tok = lumina_iconv_convert("GB18030", (const char*)nbuf, size, decoded, false);
+\t\t\t\t\t\t\tif (!ok) {
+\t\t\t\t\t\t\t\tsize_t ulen = TVPUtf8ToWideCharString((const char*)nbuf, NULL);
+\t\t\t\t\t\t\t\tif (ulen != (size_t)-1) {
+\t\t\t\t\t\t\t\t\tdecoded.resize(ulen);
+\t\t\t\t\t\t\t\t\tTVPUtf8ToWideCharString((const char*)nbuf, decoded.data());
+\t\t\t\t\t\t\t\t\tok = true;
+\t\t\t\t\t\t\t\t}
+\t\t\t\t\t\t\t}
+\t\t\t\t\t\t\tif (!ok) ok = lumina_iconv_convert("GB18030", (const char*)nbuf, size, decoded, true);
+\t\t\t\t\t\t} else if (encLower == TJS_W("shift_jis") || encLower == TJS_W("sjis") || encLower == TJS_W("shiftjis") || encLower == TJS_W("shift-jis") || encLower == TJS_W("cp932")) {
+\t\t\t\t\t\t\tok = lumina_iconv_convert("CP932", (const char*)nbuf, size, decoded, false);
+\t\t\t\t\t\t\tif (!ok) {
+\t\t\t\t\t\t\t\tsize_t ulen = TVPUtf8ToWideCharString((const char*)nbuf, NULL);
+\t\t\t\t\t\t\t\tif (ulen != (size_t)-1) {
+\t\t\t\t\t\t\t\t\tdecoded.resize(ulen);
+\t\t\t\t\t\t\t\t\tTVPUtf8ToWideCharString((const char*)nbuf, decoded.data());
+\t\t\t\t\t\t\t\t\tok = true;
+\t\t\t\t\t\t\t\t}
+\t\t\t\t\t\t\t}
+\t\t\t\t\t\t\tif (!ok) ok = lumina_iconv_convert("GB18030", (const char*)nbuf, size, decoded, false);
+\t\t\t\t\t\t\tif (!ok) ok = lumina_iconv_convert("CP932", (const char*)nbuf, size, decoded, true);
+\t\t\t\t\t\t} else {
+\t\t\t\t\t\t\tsize_t ulen = TVPUtf8ToWideCharString((const char*)nbuf, NULL);
+\t\t\t\t\t\t\tif (ulen != (size_t)-1) {
+\t\t\t\t\t\t\t\tdecoded.resize(ulen);
+\t\t\t\t\t\t\t\tTVPUtf8ToWideCharString((const char*)nbuf, decoded.data());
+\t\t\t\t\t\t\t\tok = true;
+\t\t\t\t\t\t\t}
+\t\t\t\t\t\t\tif (!ok) ok = lumina_iconv_convert("CP932", (const char*)nbuf, size, decoded, false);
+\t\t\t\t\t\t\tif (!ok) ok = lumina_iconv_convert("GB18030", (const char*)nbuf, size, decoded, false);
+\t\t\t\t\t\t\tif (!ok) ok = lumina_iconv_convert("CP932", (const char*)nbuf, size, decoded, true);
+\t\t\t\t\t\t}
+\t\t\t\t\t\tif (!ok) TVPThrowExceptionMessage(TJSNarrowToWideConversionError);
+\t\t\t\t\t\tBufferLen = decoded.size();
+\t\t\t\t\t\tBuffer = new tjs_char[BufferLen + 1];
+\t\t\t\t\t\tif (BufferLen > 0) memcpy(Buffer, decoded.data(), BufferLen * sizeof(tjs_char));
+\t\t\t\t\t}'''
+    assert old_mbcs in txt, "ansi/mbcs decoding block not found in TextStream.cpp"
+    txt = txt.replace(old_mbcs, new_mbcs, 1)
+    write_lf(p, txt)
+    print("Patched TextStream.cpp (UTF-8 + CP932 Shift-JIS + GB18030 GBK auto-decoding via iconv).")
+
+# -----------------------------------------------------------------------------
+# I5. Patch external/krkrz/base/StorageIntf.cpp:
+#     Add Kirikiroid2 Storages.setTextEncoding / getTextEncoding /
+#     setXP3ArchiveExtractionFilter / setXP3ArchiveContentFilter
+# -----------------------------------------------------------------------------
+p, txt = read_lf('external/krkrz/base/StorageIntf.cpp')
+if 'setXP3ArchiveExtractionFilter' not in txt:
+    old_st_end = '''TJS_END_NATIVE_STATIC_METHOD_DECL(/*func. name*/getFileProperty )
+//----------------------------------------------------------------------
+\tTJS_END_NATIVE_MEMBERS'''
+    new_st_end = '''TJS_END_NATIVE_STATIC_METHOD_DECL(/*func. name*/getFileProperty )
+//----------------------------------------------------------------------
+TJS_BEGIN_NATIVE_METHOD_DECL(/*func. name*/setTextEncoding) {
+\tif (numparams < 1) return TJS_E_BADPARAMCOUNT;
+\tttstr enc = *param[0];
+\textern void TVPSetDefaultReadEncoding(const ttstr& encoding);
+\textern void lumina_krkr_set_script_text_encoding(const ttstr& encoding);
+\tTVPSetDefaultReadEncoding(enc);
+\tlumina_krkr_set_script_text_encoding(enc);
+\treturn TJS_S_OK;
+}
+TJS_END_NATIVE_STATIC_METHOD_DECL(/*func. name*/setTextEncoding)
+//----------------------------------------------------------------------
+TJS_BEGIN_NATIVE_METHOD_DECL(/*func. name*/getTextEncoding) {
+\textern const tjs_char* TVPGetDefaultReadEncoding();
+\tif (result) *result = TVPGetDefaultReadEncoding();
+\treturn TJS_S_OK;
+}
+TJS_END_NATIVE_STATIC_METHOD_DECL(/*func. name*/getTextEncoding)
+//----------------------------------------------------------------------
+TJS_BEGIN_NATIVE_METHOD_DECL(/*func. name*/setXP3ArchiveExtractionFilter) {
+\tif (numparams < 1) return TJS_E_BADPARAMCOUNT;
+\textern void lumina_xp3_set_extraction_filter_variant(const tTJSVariant *param);
+\tlumina_xp3_set_extraction_filter_variant(param[0]);
+\treturn TJS_S_OK;
+}
+TJS_END_NATIVE_STATIC_METHOD_DECL(/*func. name*/setXP3ArchiveExtractionFilter)
+//----------------------------------------------------------------------
+TJS_BEGIN_NATIVE_METHOD_DECL(/*func. name*/setXP3ArchiveContentFilter) {
+\tif (numparams < 1) return TJS_E_BADPARAMCOUNT;
+\textern void lumina_xp3_set_content_filter_variant(const tTJSVariant *param);
+\tlumina_xp3_set_content_filter_variant(param[0]);
+\treturn TJS_S_OK;
+}
+TJS_END_NATIVE_STATIC_METHOD_DECL(/*func. name*/setXP3ArchiveContentFilter)
+//----------------------------------------------------------------------
+\tTJS_END_NATIVE_MEMBERS'''
+    assert old_st_end in txt, "getFileProperty end block not found in StorageIntf.cpp"
+    txt = txt.replace(old_st_end, new_st_end, 1)
+    write_lf(p, txt)
+    print("Patched StorageIntf.cpp (Kirikiroid2 setTextEncoding + setXP3ArchiveExtractionFilter).")
+
+# -----------------------------------------------------------------------------
+# I6. Patch external/krkrz/base/ScriptMgnIntf.cpp:
+#     1) Load Kirikiroid2 xp3filter.tjs + auto-execute patch.tjs before startup.tjs
+#     2) Fallback to System/Initialize.tjs if startup.tjs cannot be opened
+#     3) Include full stack trace in TVPShowScriptException MessageDlg payload
+#     4) Export lumina_krkr_set_script_text_encoding & lumina_krkr_reset_script_engine_state
+# -----------------------------------------------------------------------------
+p, txt = read_lf('external/krkrz/base/ScriptMgnIntf.cpp')
+if 'lumina_krkr_reset_script_engine_state' not in txt:
+    old_exec_st = '''void TVPExecuteStartupScript()
+{
+\t// execute "startup.tjs"
+\ttry
+\t{
+\t\ttry
+\t\t{
+\t\t\tTVPAddLog( TVPInfoLoadingStartupScript + TVPStartupScriptName );
+\t\t\tTVPExecuteStorage(TVPStartupScriptName);
+\t\t\tTVPAddLog( (const tjs_char*)TVPInfoStartupScriptEnded );
+\t\t}
+\t\tTJS_CONVERT_TO_TJS_EXCEPTION
+\t}
+\tTVP_CATCH_AND_SHOW_SCRIPT_EXCEPTION(TJS_W("startup"))
+}'''
+    new_exec_st = '''extern void lumina_krkr_load_xp3filter(void);
+extern ttstr TVPGetAppPath();
+
+void lumina_krkr_set_script_text_encoding(const ttstr& encoding)
+{
+\tTVPScriptTextEncoding = encoding;
+}
+
+void lumina_krkr_reset_script_engine_state(void)
+{
+\tTVPScriptEngineInit = false;
+\tTVPScriptEngineUninit = false;
+\tTVPScriptTextEncoding = TJS_W("UTF-8");
+\tTVPStartupScriptName = TJS_W("startup.tjs");
+}
+
+void TVPExecuteStartupScript()
+{
+\t// 1. Load Kirikiroid2 xp3filter.tjs BEFORE opening any encrypted XP3 archive
+\tlumina_krkr_load_xp3filter();
+
+\t// 2. Auto-execute Kirikiroid2 patch.tjs (from game root or entry archive) BEFORE startup.tjs
+\ttry
+\t{
+\t\tttstr patchPath = TVPGetAppPath() + TJS_W("patch.tjs");
+\t\tif (!TVPIsExistentStorageNoSearch(patchPath))
+\t\t{
+\t\t\tttstr projPatch = TVPProjectDir + TJS_W("patch.tjs");
+\t\t\tif (TVPIsExistentStorageNoSearch(projPatch)) patchPath = projPatch;
+\t\t\telse patchPath.Clear();
+\t\t}
+\t\tif (!patchPath.IsEmpty())
+\t\t{
+\t\t\tTVPAddImportantLog(ttstr(TJS_W("(info) Executing Kirikiroid2 patch.tjs : ")) + patchPath);
+\t\t\tTVPExecuteStorage(patchPath);
+\t\t}
+\t}
+\tcatch (const TJS::eTJSScriptError &e)
+\t{
+\t\tTVPAddImportantLog(ttstr(TJS_W("(warn) patch.tjs script error: ")) + e.GetMessage());
+\t\tif (e.GetTrace().GetLen() != 0)
+\t\t\tTVPAddImportantLog(ttstr(TJS_W("trace : ")) + e.GetTrace());
+\t}
+\tcatch (const TJS::eTJS &e)
+\t{
+\t\tTVPAddImportantLog(ttstr(TJS_W("(warn) patch.tjs error: ")) + e.GetMessage());
+\t}
+\tcatch (...)
+\t{
+\t\tTVPAddImportantLog(TJS_W("(warn) patch.tjs threw unknown exception."));
+\t}
+
+\t// 3. Execute startup.tjs (with Kirikiroid2 fallback to System/Initialize.tjs if missing)
+\ttry
+\t{
+\t\ttry
+\t\t{
+\t\t\tTVPAddLog( TVPInfoLoadingStartupScript + TVPStartupScriptName );
+\t\t\tif (TVPIsExistentStorage(TVPStartupScriptName))
+\t\t\t{
+\t\t\t\tTVPExecuteStorage(TVPStartupScriptName);
+\t\t\t}
+\t\t\telse if (TVPIsExistentStorage(TJS_W("System/Initialize.tjs")))
+\t\t\t{
+\t\t\t\tTVPAddImportantLog(TJS_W("(info) startup.tjs not found; falling back to System/Initialize.tjs"));
+\t\t\t\tTVPExecuteStorage(TJS_W("System/Initialize.tjs"));
+\t\t\t}
+\t\t\telse
+\t\t\t{
+\t\t\t\tTVPExecuteStorage(TVPStartupScriptName);
+\t\t\t}
+\t\t\tTVPAddLog( (const tjs_char*)TVPInfoStartupScriptEnded );
+\t\t}
+\t\tTJS_CONVERT_TO_TJS_EXCEPTION
+\t}
+\tTVP_CATCH_AND_SHOW_SCRIPT_EXCEPTION(TJS_W("startup"))
+}'''
+    assert old_exec_st in txt, "TVPExecuteStartupScript block not found in ScriptMgnIntf.cpp"
+    txt = txt.replace(old_exec_st, new_exec_st, 1)
+
+    old_se_dlg = '''\t\tttstr errstr = (ttstr(TVPScriptExceptionRaised) + TJS_W("\\n") + e.GetMessage());
+\t\tTVPAddLog(ttstr(TVPScriptExceptionRaised) + TJS_W("\\n") + e.GetMessage());
+\t\tif(e.GetTrace().GetLen() != 0)
+\t\t\tTVPAddLog(ttstr(TJS_W("trace : ")) + e.GetTrace());
+\t\tApplication->MessageDlg( errstr.AsStdString(), Application->GetTitle(), mtStop, mbOK );'''
+    new_se_dlg = '''\t\tttstr errstr = (ttstr(TVPScriptExceptionRaised) + TJS_W("\\n") + e.GetMessage());
+\t\tTVPAddLog(ttstr(TVPScriptExceptionRaised) + TJS_W("\\n") + e.GetMessage());
+\t\tif(e.GetTrace().GetLen() != 0)
+\t\t{
+\t\t\tTVPAddLog(ttstr(TJS_W("trace : ")) + e.GetTrace());
+\t\t\terrstr += TJS_W("\\ntrace : ") + e.GetTrace();
+\t\t}
+\t\tApplication->MessageDlg( errstr.AsStdString(), Application->GetTitle(), mtStop, mbOK );'''
+    assert old_se_dlg in txt, "TVPShowScriptException MessageDlg block not found in ScriptMgnIntf.cpp"
+    txt = txt.replace(old_se_dlg, new_se_dlg, 1)
+    write_lf(p, txt)
+    print("Patched ScriptMgnIntf.cpp (xp3filter.tjs + patch.tjs auto-load, trace capture, session reset).")
 
 # -----------------------------------------------------------------------------
 # J. Patch external/krkrz/visual/FreeType.cpp:
@@ -675,6 +1412,9 @@ extern void TVPGetSystemFontListFromFreeType(std::vector<tjs_string>& faces);
 extern void lumina_krkr_reset_sysinit_state(void);
 extern void lumina_krkr_reset_atexit_state(void);
 extern void lumina_krkr_reset_extension_state(void);
+extern void lumina_krkr_reset_script_engine_state(void);
+extern void lumina_krkr_reset_xp3filter(void);
+extern void TVPSetDefaultReadEncoding(const ttstr& encoding);
 extern void lumina_krkr_clear_logs(void);
 
 static std::atomic<LuminaKrkrWindowCallback> g_lumina_win_cb{nullptr};
@@ -820,6 +1560,9 @@ extern "C" void lumina_krkr_reset_session_state(void)
 {
 \tg_lumina_krkr_force_quit.store(false);
 \tlumina_krkr_clear_logs();
+\tlumina_krkr_reset_xp3filter();
+\tlumina_krkr_reset_script_engine_state();
+\tTVPSetDefaultReadEncoding(TJS_W("UTF-8"));
 \tlumina_krkr_reset_sysinit_state();
 \tlumina_krkr_reset_atexit_state();
 \tlumina_krkr_reset_extension_state();

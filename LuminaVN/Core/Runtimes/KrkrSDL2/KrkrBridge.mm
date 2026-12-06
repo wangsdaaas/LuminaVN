@@ -34,6 +34,7 @@ static NSString *gKrkrFontLabel = @"";
 @property (nonatomic, copy) NSString *entryPath;
 @property (nonatomic, copy) NSString *saveDir;
 @property (nonatomic, copy) NSArray<NSString *> *fallbackFontPaths;
+@property (nonatomic, copy) NSString *encoding;
 @property (nonatomic, assign) BOOL stretchFullscreen;
 @property (nonatomic, assign) BOOL didNotifyWindowReady;
 @property (nonatomic, copy, nullable) void (^onWindowReady)(UIWindow *sdlWindow);
@@ -225,21 +226,34 @@ static NSString *luminaKrkrRegisterAllFonts(NSString *gameRoot, NSArray<NSString
     NSString *defaultFace = luminaKrkrRegisterAllFonts(self.gameRoot, self.fallbackFontPaths);
     gKrkrFontLabel = defaultFace.length > 0 ? defaultFace : @"(未检测到字体)";
 
+    // Resolve /var -> /private/var consistently so System.exePath and TVPProjectDir share the exact same prefix
+    NSString *resolvedRoot = [self.gameRoot stringByResolvingSymlinksInPath] ?: self.gameRoot;
+    NSString *resolvedEntry = [self.entryPath stringByResolvingSymlinksInPath] ?: self.entryPath;
+    NSString *resolvedSave = [self.saveDir stringByResolvingSymlinksInPath] ?: self.saveDir;
+
     // Build virtual argv matching Windows / Kirikiroid2 layout:
-    // argv[0] = <gameRoot>/krkr.exe  -> sets System.exePath to <gameRoot>/ so sibling .xp3 files mount cleanly
+    // argv[0] = <gameRoot>/krkr.exe  -> sets System.exePath to <gameRoot>/ so sibling .xp3 / patch.tjs / xp3filter.tjs mount cleanly
     // argv[1] = <entryPath>          -> 启动游戏.xp3 / data.xp3 / data/ / <gameRoot>
     // argv[2] = -datapath=<saveDir>  -> isolated persistent save directory
     // argv[3] = -deffont=<faceName>  -> verified FreeType CJK font
-    NSString *fakeExe = [self.gameRoot stringByAppendingPathComponent:@"krkr.exe"];
-    NSString *dataPathArg = [NSString stringWithFormat:@"-datapath=%@", self.saveDir];
+    // argv[4] = -readencoding=...    -> optional user-configured text encoding (gbk / Shift_JIS / UTF-8)
+    NSString *fakeExe = [resolvedRoot stringByAppendingPathComponent:@"krkr.exe"];
+    NSString *dataPathArg = [NSString stringWithFormat:@"-datapath=%@", resolvedSave];
 
     std::vector<std::string> argStorage;
     argStorage.push_back(std::string([fakeExe fileSystemRepresentation]));
-    argStorage.push_back(std::string([self.entryPath fileSystemRepresentation]));
+    argStorage.push_back(std::string([resolvedEntry fileSystemRepresentation]));
     argStorage.push_back(std::string([dataPathArg UTF8String]));
     if (defaultFace.length > 0) {
         NSString *defFontArg = [NSString stringWithFormat:@"-deffont=%@", defaultFace];
         argStorage.push_back(std::string([defFontArg UTF8String]));
+    }
+    if ([self.encoding isEqualToString:@"gbk"]) {
+        argStorage.push_back("-readencoding=gbk");
+    } else if ([self.encoding isEqualToString:@"shift_jis"]) {
+        argStorage.push_back("-readencoding=Shift_JIS");
+    } else if ([self.encoding isEqualToString:@"utf8"]) {
+        argStorage.push_back("-readencoding=UTF-8");
     }
 
     std::vector<char *> argvPtrs;
@@ -256,20 +270,26 @@ static NSString *luminaKrkrRegisterAllFonts(NSString *gameRoot, NSArray<NSString
     lumina_krkr_set_window_callback(nullptr);
     gKrkrWindowID.store(0);
 
-    char errBuf[2048];
+    char errBuf[4096];
     errBuf[0] = '\0';
     lumina_krkr_get_last_error(errBuf, (int)sizeof(errBuf));
+    char logBuf[4096];
+    logBuf[0] = '\0';
+    lumina_krkr_get_recent_log(logBuf, (int)sizeof(logBuf));
+    NSString *logStr = logBuf[0] ? ([NSString stringWithUTF8String:logBuf] ?: @"") : @"";
+
     if (errBuf[0] != '\0') {
-        NSString *detail = [[NSString stringWithUTF8String:errBuf]
+        NSString *detail = [([NSString stringWithUTF8String:errBuf] ?: @"")
             stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
         if (detail.length > 0) {
-            errorMsg = [NSString stringWithFormat:@"KiriKiri2 / Z 运行出错：\n%@", detail];
+            if (logStr.length > 0) {
+                NSString *tailLog = logStr.length > 1800 ? [logStr substringFromIndex:logStr.length - 1800] : logStr;
+                errorMsg = [NSString stringWithFormat:@"KiriKiri2 / Z 运行出错：\n%@\n\n--- 最近日志 ---\n%@", detail, tailLog];
+            } else {
+                errorMsg = [NSString stringWithFormat:@"KiriKiri2 / Z 运行出错：\n%@", detail];
+            }
         }
     } else if (exitCode != 0) {
-        char logBuf[1536];
-        logBuf[0] = '\0';
-        lumina_krkr_get_recent_log(logBuf, (int)sizeof(logBuf));
-        NSString *logStr = logBuf[0] ? [NSString stringWithUTF8String:logBuf] : @"";
         errorMsg = logStr.length > 0
             ? [NSString stringWithFormat:@"KiriKiri2 / Z 异常退出（状态码 %d）：\n%@", exitCode, logStr]
             : [NSString stringWithFormat:@"KiriKiri2 / Z 异常退出（状态码 %d）。", exitCode];
@@ -304,6 +324,7 @@ static NSString *luminaKrkrRegisterAllFonts(NSString *gameRoot, NSArray<NSString
                entryPath:(NSString *)entryPath
                  saveDir:(NSString *)saveDir
        fallbackFontPaths:(NSArray<NSString *> *)fallbackFontPaths
+                encoding:(NSString *)encoding
        stretchFullscreen:(BOOL)stretchFullscreen
            onWindowReady:(void (^ _Nullable)(UIWindow *sdlWindow))onWindowReady
                   onExit:(void (^)(NSString * _Nullable errorMessage))completion {
@@ -318,6 +339,7 @@ static NSString *luminaKrkrRegisterAllFonts(NSString *gameRoot, NSArray<NSString
     runner.entryPath = entryPath.length > 0 ? entryPath : gameRoot;
     runner.saveDir = saveDir;
     runner.fallbackFontPaths = fallbackFontPaths ?: @[];
+    runner.encoding = encoding ?: @"auto";
     runner.stretchFullscreen = stretchFullscreen;
     runner.didNotifyWindowReady = NO;
     runner.onWindowReady = onWindowReady;
@@ -446,9 +468,9 @@ static NSString *luminaKrkrRegisterAllFonts(NSString *gameRoot, NSArray<NSString
      session.outputVolume * 100.0f,
      outputs.count > 0 ? [outputs componentsJoinedByString:@","] : @"无"];
 
-    [out appendString:@"内置静态插件: KAGParser, wuvorbis, wutcwf, extrans, fstat, json, varfile, scriptsEx, saveStruct, csvParser, layerExBTOA\n"];
+    [out appendString:@"内置静态插件(22): xp3filter, KAGParser, wuvorbis, wutcwf, extrans, fstat, json, varfile, scriptsEx, saveStruct, csvParser, layerExBTOA, layerExImage, layerExSave, layerExRaster, shrinkCopy, addFont, win32dialog, getSample, fftgraph, getabout\n"];
 
-    char logBuf[2500];
+    char logBuf[4096];
     logBuf[0] = '\0';
     lumina_krkr_get_recent_log(logBuf, (int)sizeof(logBuf));
     NSString *recentLog = logBuf[0] ? [NSString stringWithUTF8String:logBuf] : @"";
@@ -470,6 +492,7 @@ static NSString *luminaKrkrRegisterAllFonts(NSString *gameRoot, NSArray<NSString
                entryPath:(NSString *)entryPath
                  saveDir:(NSString *)saveDir
        fallbackFontPaths:(NSArray<NSString *> *)fallbackFontPaths
+                encoding:(NSString *)encoding
        stretchFullscreen:(BOOL)stretchFullscreen
            onWindowReady:(void (^ _Nullable)(UIWindow *sdlWindow))onWindowReady
                   onExit:(void (^)(NSString * _Nullable errorMessage))completion {

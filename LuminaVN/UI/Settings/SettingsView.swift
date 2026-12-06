@@ -113,7 +113,7 @@ struct SettingsView: View {
                     HStack {
                         Text("KiriKiri2 / Z 原生 C++ 内核 (krkrsdl2)")
                         Spacer()
-                        Text(LuminaKrkrBridge.isAvailable() ? "已启用 (Metal + TJS2 + 12插件)" : "轻量回退模式")
+                        Text(LuminaKrkrBridge.isAvailable() ? "已启用 (Metal + TJS2 + 22插件)" : "轻量回退模式")
                             .foregroundStyle(LuminaKrkrBridge.isAvailable() ? .green : .orange)
                     }
                     HStack {
@@ -143,8 +143,8 @@ struct SettingsView: View {
     }
 
     private static var appVersionLabel: String {
-        let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.1.0"
-        let bld = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "9"
+        let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.1.1"
+        let bld = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "10"
         return "v\(ver) (Build \(bld))"
     }
 }
