@@ -719,7 +719,7 @@ utils_h_path = os.path.join(src_dir, 'Utils.h')
 utils_h = open(utils_h_path, encoding='utf-8', errors='replace').read()
 if 'g_lumina_last_error' not in utils_h:
     old_ext = 'extern std::string g_stderrpath;'
-    new_ext = 'extern std::string g_stderrpath;\nextern std::string g_lumina_last_error;\nextern std::string g_lumina_last_audio_error;\nextern std::string g_lumina_bgm_xray;\nextern unsigned int g_lumina_ch_gen[64];'
+    new_ext = 'extern std::string g_stderrpath;\nextern std::string g_lumina_last_error;\nextern std::string g_lumina_last_audio_error;\nextern std::string g_lumina_bgm_xray;\nextern unsigned int g_lumina_ch_gen[64];\nextern unsigned int g_lumina_bgm_restarts;'
     assert old_ext in utils_h, "g_stderrpath not found in Utils.h"
     utils_h = utils_h.replace(old_ext, new_ext, 1)
 
@@ -917,6 +917,61 @@ if 'SDL_WINDOWEVENT_SIZE_CHANGED' not in ev:
     ev = ev.replace(old_resize, new_resize, 1)
     print("Patched ONScripter_event.cpp SDL_WINDOWEVENT_SIZE_CHANGED handling.")
 
+# Guard ONS_MUSIC_EVENT against stale callbacks when new BGM is already playing, and set exact fadein end volume
+old_mus_ev = '''    if ( event.type == ONS_MUSIC_EVENT ){
+        if ( music_play_loop_flag ||
+             (cd_play_loop_flag && !cdaudio_flag ) ){
+            stopBGM( true );
+            if (music_file_name){
+                playSound(music_file_name, SOUND_MUSIC, true);
+                Mix_SetMusicPosition( music_loopback_offset );
+            }
+            else
+                playCDAudio();
+        }
+        else{
+            stopBGM( false );
+        }
+    }'''
+new_mus_ev = '''    if ( event.type == ONS_MUSIC_EVENT ){
+        if ( Mix_PlayingMusic() ){
+            /* Stale ONS_MUSIC_EVENT from prior track while new BGM is actively playing -> ignore */
+        }
+        else if ( music_play_loop_flag ||
+             (cd_play_loop_flag && !cdaudio_flag ) ){
+            g_lumina_bgm_restarts++;
+            stopBGM( true );
+            if (music_file_name){
+                playSound(music_file_name, SOUND_MUSIC, true);
+                if (music_loopback_offset > 0.0)
+                    Mix_SetMusicPosition( music_loopback_offset );
+            }
+            else
+                playCDAudio();
+        }
+        else{
+            stopBGM( false );
+        }
+    }'''
+if 'g_lumina_bgm_restarts++' not in ev:
+    assert old_mus_ev in ev, "ONS_MUSIC_EVENT block not found in ONScripter_event.cpp"
+    ev = ev.replace(old_mus_ev, new_mus_ev, 1)
+    print("Patched ONScripter_event.cpp ONS_MUSIC_EVENT stale-event guard.")
+
+old_fadein_end = '''        } else {
+            if (timer_bgmfade_id) SDL_RemoveTimer( timer_bgmfade_id );
+            timer_bgmfade_id = 0;
+            mp3fadeout_duration_internal = 0;'''
+new_fadein_end = '''        } else {
+            Mix_VolumeMusic( music_volume * 104 / 100 );
+            if (timer_bgmfade_id) SDL_RemoveTimer( timer_bgmfade_id );
+            timer_bgmfade_id = 0;
+            mp3fadeout_duration_internal = 0;'''
+if 'Mix_VolumeMusic( music_volume * 104 / 100 );' not in ev:
+    assert old_fadein_end in ev, "BGM_FADEIN completion block not found in ONScripter_event.cpp"
+    ev = ev.replace(old_fadein_end, new_fadein_end, 1)
+    print("Patched ONScripter_event.cpp BGM_FADEIN completion volume.")
+
 # Guard ONS_CHUNK_EVENT with per-channel generation + !Mix_Playing so stale events never kill new chunks
 old_chunk_ev = '''    else if ( event.type == ONS_CHUNK_EVENT ){ // for processing btntim2 and automode correctly
         if ( wave_sample[event.user.code] ){
@@ -1005,14 +1060,17 @@ old_play_load = '''    unsigned char *buffer;
         Mix_HookMusicFinished(musicFinishCallback);
     }'''
 new_play_load = '''    unsigned char *buffer;
+    static std::string s_lumina_mus_name;
     static int s_lumina_mus_loc = BaseReader::ARCHIVE_TYPE_NONE;
     static size_t s_lumina_mus_actual = 0;
     int lumina_loc = BaseReader::ARCHIVE_TYPE_NONE;
     size_t lumina_actual = (size_t)length;
 
-    if (format & SOUND_MUSIC && 
+    if ((format & SOUND_MUSIC) &&
         length == music_buffer_length &&
-        music_buffer ){
+        music_buffer &&
+        filename &&
+        s_lumina_mus_name == filename ){
         buffer = music_buffer;
         lumina_loc = s_lumina_mus_loc;
         lumina_actual = s_lumina_mus_actual;
@@ -1101,17 +1159,32 @@ new_play_load = '''    unsigned char *buffer;
             g_lumina_bgm_xray = xbuf;
         }
         Mix_VolumeMusic( music_volume * 104 / 100 );
-        Mix_HookMusicFinished(musicFinishCallback);
-        if ( music_info && Mix_PlayMusic( music_info, (music_play_loop_flag&&music_loopback_offset==0.0)?-1:0 ) == 0 ){
+        Mix_HookMusicFinished(NULL);
+        int lumina_loops = (music_play_loop_flag && music_loopback_offset == 0.0) ? -1 : 0;
+        if ( music_info && Mix_PlayMusic( music_info, lumina_loops ) == 0 ){
+            if (music_buffer && music_buffer != buffer) {
+                delete[] music_buffer;
+            }
             music_buffer = buffer;
             music_buffer_length = length;
+            s_lumina_mus_name = filename ? filename : "";
             s_lumina_mus_loc = lumina_loc;
             s_lumina_mus_actual = lumina_actual;
+            if (lumina_loops != -1) {
+                Mix_HookMusicFinished(musicFinishCallback);
+            }
             return SOUND_MUSIC;
         }
         if (music_info) {
             g_lumina_last_audio_error = Mix_GetError();
             utils::printError("Mix_PlayMusic failed [%s]: %s\\n", filename, Mix_GetError());
+            Mix_FreeMusic(music_info);
+            music_info = NULL;
+        }
+        if (buffer == music_buffer) {
+            music_buffer = NULL;
+            music_buffer_length = 0;
+            s_lumina_mus_name.clear();
         }
     }'''
 if 'g_lumina_bgm_xray' not in snd:
@@ -1163,15 +1236,59 @@ if 'Mix_HaltChannel( channel );' not in snd:
     snd = snd.replace(old_play_wave, new_play_wave, 1)
     print("Patched ONScripter_sound.cpp playWave halt/free order + channel generation counter.")
 
-old_stop_bgm_clr = '''    if ( !continue_flag ){
-        setStr( &music_file_name, NULL );'''
-new_stop_bgm_clr = '''    if ( !continue_flag ){
+old_stop_bgm_halt = '''    if ( music_info ){
+        ext_music_play_once_flag = true;
+        Mix_HaltMusic();
+        Mix_FreeMusic( music_info );
+        music_info = NULL;
+    }
+
+    if ( midi_info ){
+        ext_music_play_once_flag = true;
+        Mix_HaltMusic();
+        Mix_FreeMusic( midi_info );
+        midi_info = NULL;
+    }
+
+    if ( !continue_flag ){
+        setStr( &music_file_name, NULL );
+        music_play_loop_flag = false;
+        if (music_buffer){
+            delete[] music_buffer;
+            music_buffer = NULL;
+        }'''
+new_stop_bgm_halt = '''    if ( music_info ){
+        ext_music_play_once_flag = true;
+        Mix_HookMusicFinished(NULL);
+        Mix_HaltMusic();
+        Mix_FreeMusic( music_info );
+        music_info = NULL;
+        SDL_FlushEvent(SDL_USEREVENT + 1);
+    }
+
+    if ( midi_info ){
+        ext_music_play_once_flag = true;
+        Mix_HookMusicFinished(NULL);
+        Mix_HaltMusic();
+        Mix_FreeMusic( midi_info );
+        midi_info = NULL;
+        SDL_FlushEvent(SDL_USEREVENT + 1);
+    }
+
+    if ( !continue_flag ){
         g_lumina_bgm_xray.clear();
-        setStr( &music_file_name, NULL );'''
-if 'g_lumina_bgm_xray.clear();' not in snd:
-    assert old_stop_bgm_clr in snd, "stopBGM !continue_flag marker not found in ONScripter_sound.cpp"
-    snd = snd.replace(old_stop_bgm_clr, new_stop_bgm_clr, 1)
-    print("Patched ONScripter_sound.cpp stopBGM to clear BGM X-Ray metadata.")
+        g_lumina_bgm_restarts = 0;
+        setStr( &music_file_name, NULL );
+        music_play_loop_flag = false;
+        if (music_buffer){
+            delete[] music_buffer;
+            music_buffer = NULL;
+        }
+        music_buffer_length = 0;'''
+if 'SDL_FlushEvent(SDL_USEREVENT + 1);' not in snd:
+    assert old_stop_bgm_halt in snd, "stopBGM halt/free block not found in ONScripter_sound.cpp"
+    snd = snd.replace(old_stop_bgm_halt, new_stop_bgm_halt, 1)
+    print("Patched ONScripter_sound.cpp stopBGM to unhook musicFinishCallback, flush ONS_MUSIC_EVENT, and clear buffer len.")
 open(snd_path, 'w', encoding='utf-8').write(snd)
 
 # 1b2. Fix Metal swapchain stale-frame readback bug in ofscopyCommand() & bltCommand() (fixes Ever17 double-layer ghosting!)
@@ -1369,7 +1486,7 @@ if 'SDL_Rect upd_rect = rect;' not in ons_cpp:
 
 if 'luminaGetDiagnostics' not in ons_cpp:
     old_quit_hdr = 'void ONScripter::quit()\n{'
-    new_quit_hdr = 'void ONScripter::quit()\n{\n    if (lumina_did_quit) return;\n    lumina_did_quit = true;\n    FontInfo::clearFontCache();'
+    new_quit_hdr = 'void ONScripter::quit()\n{\n    if (lumina_did_quit) return;\n    lumina_did_quit = true;\n    Mix_HookMusicFinished(NULL);\n    FontInfo::clearFontCache();'
     if old_quit_hdr in ons_cpp:
         ons_cpp = ons_cpp.replace(old_quit_hdr, new_quit_hdr, 1)
     old_quit = '    SDL_DestroyRenderer(renderer);\n    SDL_Quit();'
@@ -1440,7 +1557,7 @@ void ONScripter::luminaGetDiagnostics(char *outBuf, int bufSize) {
         "音频设备: %s (driver=%s, opened=%d, %dHz %s %dch)\\n"
         "音量: BGM=%d SE=%d Voice=%d | MixPlayingMusic=%d\\n"
         "当前BGM: %s\\n"
-        "BGM详情: %s | pos=%.1fs | loopOff=%.1fs\\n"
+        "BGM详情: %s | pos=%.1fs | loopOff=%.1fs | restarts=%u | mixVol=%d/%d\\n"
         "活跃通道: %s | loopbgm=%s,%s\\n"
         "音乐解码器: %s\\n"
         "最近音频错误: %s",
@@ -1452,6 +1569,7 @@ void ONScripter::luminaGetDiagnostics(char *outBuf, int bufSize) {
         music_volume, se_volume, voice_volume, Mix_PlayingMusic(),
         music_file_name ? music_file_name : "(无)",
         g_lumina_bgm_xray.empty() ? "(无)" : g_lumina_bgm_xray.c_str(), mpos, music_loopback_offset,
+        g_lumina_bgm_restarts, Mix_VolumeMusic(-1), Mix_MasterVolume(-1),
         actCh[0] ? actCh : "(无)",
         loop_bgm_name[0] ? loop_bgm_name[0] : "-", loop_bgm_name[1] ? loop_bgm_name[1] : "-",
         decs[0] ? decs : "(无)",

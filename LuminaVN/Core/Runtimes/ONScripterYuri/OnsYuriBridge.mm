@@ -30,6 +30,7 @@ std::string g_lumina_last_error = "";
 std::string g_lumina_last_audio_error = "";
 std::string g_lumina_bgm_xray = "";
 unsigned int g_lumina_ch_gen[64] = {0};
+unsigned int g_lumina_bgm_restarts = 0;
 
 // Video playback hook referenced by ONScripter_sound.cpp on iOS
 extern "C" void playVideoIOS(const char *filename, bool click_flag, bool loop_flag) {

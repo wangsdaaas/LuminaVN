@@ -39,6 +39,17 @@ jobs:
         if: steps.cache-onsyuri.outputs.cache-hit != 'true'
         run: bash scripts/build_onsyuri_ios.sh
 
+      - name: Cache krkrsdl2 + FAudio + 12 Plugins iOS ARM64 Static Libraries
+        id: cache-krkrsdl2
+        uses: actions/cache@v4
+        with:
+          path: LuminaVN/Vendor/KrkrSDL2
+          key: krkrsdl2-ios-arm64-v1-${{ hashFiles('scripts/build_krkrsdl2_ios.sh', 'scripts/build_onsyuri_ios.sh') }}
+
+      - name: Build krkrsdl2 + FAudio + 12 Static Plugins for iOS ARM64
+        if: steps.cache-krkrsdl2.outputs.cache-hit != 'true'
+        run: bash scripts/build_krkrsdl2_ios.sh
+
       - name: Fetch stb_vorbis (for KAG3 OGG Audio Bridge) & Bundled CJK Fallback Font
         run: |
           mkdir -p LuminaVN/Core/Decoders/ThirdParty LuminaVN/Resources/Fonts
@@ -77,12 +88,12 @@ jobs:
           mkdir -p build/Payload
           cp -R build/LuminaVN.xcarchive/Products/Applications/LuminaVN.app build/Payload/
           cd build
-          zip -qry LuminaVN-2.0.4-ios-unsigned.ipa Payload
-          ls -lh LuminaVN-2.0.4-ios-unsigned.ipa
+          zip -qry LuminaVN-2.1.0-ios-unsigned.ipa Payload
+          ls -lh LuminaVN-2.1.0-ios-unsigned.ipa
 
       - name: Upload Unsigned IPA Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: LuminaVN-2.0.4-ios-unsigned-ipa
-          path: build/LuminaVN-2.0.4-ios-unsigned.ipa
+          name: LuminaVN-2.1.0-ios-unsigned-ipa
+          path: build/LuminaVN-2.1.0-ios-unsigned.ipa
           retention-days: 30

@@ -89,19 +89,23 @@ struct VNEngineDetector {
         // 2. KiriKiri / KAG3 signature files
         let hasXP3 = lowerNames.contains { $0.hasSuffix(".xp3") }
         let hasKS = lowerNames.contains { $0.hasSuffix(".ks") }
+        let hasStartupTJS = lowerNames.contains("startup.tjs")
         let hasDataDirWithKS: Bool = {
             let dataDir = root.appendingPathComponent("data", isDirectory: true)
             let scenarioDir = dataDir.appendingPathComponent("scenario", isDirectory: true)
             for candidate in [dataDir, scenarioDir, root.appendingPathComponent("scenario", isDirectory: true)] {
                 if let sub = try? fm.contentsOfDirectory(atPath: candidate.path),
-                   sub.contains(where: { $0.lowercased().hasSuffix(".ks") || $0.lowercased().hasSuffix(".xp3") }) {
+                   sub.contains(where: {
+                       let l = $0.lowercased()
+                       return l.hasSuffix(".ks") || l.hasSuffix(".xp3") || l == "startup.tjs"
+                   }) {
                     return true
                 }
             }
             return false
         }()
 
-        if hasXP3 || hasKS || hasDataDirWithKS {
+        if hasXP3 || hasKS || hasStartupTJS || hasDataDirWithKS {
             return (.kirikiri, root)
         }
 

@@ -1,0 +1,490 @@
+#import "KrkrBridge.h"
+#import <AVFoundation/AVFoundation.h>
+#import <UIKit/UIKit.h>
+#include <unistd.h>
+#include <limits.h>
+
+#if defined(LUMINA_HAS_KRKRSDL2) && LUMINA_HAS_KRKRSDL2
+
+#ifndef SDL_MAIN_HANDLED
+#define SDL_MAIN_HANDLED 1
+#endif
+#include <SDL2/SDL.h>
+#include <SDL2/SDL_system.h>
+#include <SDL2/SDL_syswm.h>
+#include <krkrsdl2/LuminaKrkrHooks.h>
+#include <atomic>
+#include <string>
+#include <vector>
+
+static std::atomic<bool> gKrkrRunning{false};
+static std::atomic<Uint32> gKrkrWindowID{0};
+static std::atomic<int> gKrkrWinW{932};
+static std::atomic<int> gKrkrWinH{430};
+static std::atomic<int> gKrkrLogW{1280};
+static std::atomic<int> gKrkrLogH{720};
+static std::atomic<int> gKrkrOutW{2796};
+static std::atomic<int> gKrkrOutH{1290};
+static std::atomic<int> gKrkrStretched{0};
+static NSString *gKrkrEntryLabel = @"";
+static NSString *gKrkrFontLabel = @"";
+
+@interface LuminaKrkrRunner : NSObject
+@property (nonatomic, copy) NSString *gameRoot;
+@property (nonatomic, copy) NSString *entryPath;
+@property (nonatomic, copy) NSString *saveDir;
+@property (nonatomic, copy) NSArray<NSString *> *fallbackFontPaths;
+@property (nonatomic, assign) BOOL stretchFullscreen;
+@property (nonatomic, assign) BOOL didNotifyWindowReady;
+@property (nonatomic, copy, nullable) void (^onWindowReady)(UIWindow *sdlWindow);
+@property (nonatomic, copy, nullable) void (^completion)(NSString * _Nullable errorMessage);
+@end
+
+static LuminaKrkrRunner *gActiveKrkrRunner = nil;
+
+static void luminaKrkrRefreshMetricsMainThread(void) {
+    SDL_Window *win = (SDL_Window *)lumina_krkr_get_active_window();
+    if (win) {
+        gKrkrWindowID.store(SDL_GetWindowID(win));
+    }
+    int ww = 0, wh = 0, lw = 0, lh = 0, ow = 0, oh = 0, st = 0;
+    if (lumina_krkr_get_render_metrics(&ww, &wh, &lw, &lh, &ow, &oh, &st)) {
+        if (ww > 0 && wh > 0) { gKrkrWinW.store(ww); gKrkrWinH.store(wh); }
+        if (lw > 0 && lh > 0) { gKrkrLogW.store(lw); gKrkrLogH.store(lh); }
+        if (ow > 0 && oh > 0) { gKrkrOutW.store(ow); gKrkrOutH.store(oh); }
+        gKrkrStretched.store(st);
+    }
+}
+
+static void luminaKrkrResolveMouseCoords(double nx, double ny, Sint32 *outX, Sint32 *outY) {
+    if ([NSThread isMainThread]) {
+        luminaKrkrRefreshMetricsMainThread();
+    }
+    double cx = nx < 0.0 ? 0.0 : (nx > 1.0 ? 1.0 : nx);
+    double cy = ny < 0.0 ? 0.0 : (ny > 1.0 ? 1.0 : ny);
+
+    if (gKrkrStretched.load() != 0) {
+        // When stretched fullscreen, SDL_RenderSetLogicalSize is (0, 0), so push logical game coordinates directly
+        int lw = gKrkrLogW.load();
+        int lh = gKrkrLogH.load();
+        if (lw <= 0) lw = 1280;
+        if (lh <= 0) lh = 720;
+        *outX = (Sint32)(cx * (double)lw);
+        *outY = (Sint32)(cy * (double)lh);
+    } else {
+        // Natural aspect ratio: SDL_RenderSetLogicalSize is active, so SDL_RendererEventWatch
+        // transforms window-point coordinates (0..winW, 0..winH) into exact logical coordinates.
+        int ww = gKrkrWinW.load();
+        int wh = gKrkrWinH.load();
+        if (ww <= 0) ww = 932;
+        if (wh <= 0) wh = 430;
+        *outX = (Sint32)(cx * (double)ww);
+        *outY = (Sint32)(cy * (double)wh);
+    }
+}
+
+static UIWindow * _Nullable luminaKrkrFindUIWindow(SDL_Window *sdlWin) {
+    if (sdlWin) {
+        SDL_SysWMinfo wmInfo;
+        SDL_VERSION(&wmInfo.version);
+        if (SDL_GetWindowWMInfo(sdlWin, &wmInfo) && wmInfo.subsystem == SDL_SYSWM_UIKIT) {
+            UIWindow *win = wmInfo.info.uikit.window;
+            if (win) return win;
+        }
+    }
+    Class sdlWinClass = NSClassFromString(@"SDL_uikitwindow");
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if ([scene isKindOfClass:[UIWindowScene class]]) {
+            for (UIWindow *win in ((UIWindowScene *)scene).windows) {
+                if (sdlWinClass && [win isKindOfClass:sdlWinClass]) {
+                    return win;
+                }
+            }
+        }
+    }
+    return nil;
+}
+
+static void luminaOnKrkrWindowCreated(void *rawSdlWin) {
+    SDL_Window *sdlWin = (SDL_Window *)rawSdlWin;
+    if (sdlWin) {
+        gKrkrWindowID.store(SDL_GetWindowID(sdlWin));
+    }
+    luminaKrkrRefreshMetricsMainThread();
+
+    LuminaKrkrRunner *runner = gActiveKrkrRunner;
+    if (!runner) return;
+
+    UIWindow *uiWin = luminaKrkrFindUIWindow(sdlWin);
+    if (uiWin) {
+        [uiWin makeKeyAndVisible];
+        if (!runner.didNotifyWindowReady && runner.onWindowReady) {
+            runner.didNotifyWindowReady = YES;
+            runner.onWindowReady(uiWin);
+        }
+    }
+}
+
+/// Registers game-bundled fonts + LuminaVN fallback CJK fonts into KiriKiri's FreeType registry
+/// and returns the first valid family name for `-deffont`.
+static NSString *luminaKrkrRegisterAllFonts(NSString *gameRoot, NSArray<NSString *> *fallbackPaths) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSMutableArray<NSString *> *paths = [NSMutableArray array];
+
+    // 1. Scan gameRoot top-level and data/ subfolder for TTF/OTF/TTC fonts
+    NSArray<NSString *> *scanDirs = @[
+        gameRoot,
+        [gameRoot stringByAppendingPathComponent:@"data"],
+        [gameRoot stringByAppendingPathComponent:@"font"],
+        [gameRoot stringByAppendingPathComponent:@"fonts"]
+    ];
+    for (NSString *dir in scanDirs) {
+        NSArray<NSString *> *entries = [fm contentsOfDirectoryAtPath:dir error:nil];
+        for (NSString *name in entries) {
+            NSString *lower = [name lowercaseString];
+            if ([lower hasSuffix:@".ttf"] || [lower hasSuffix:@".otf"] || [lower hasSuffix:@".ttc"]) {
+                NSString *full = [dir stringByAppendingPathComponent:name];
+                if (![paths containsObject:full]) {
+                    [paths addObject:full];
+                }
+            }
+        }
+    }
+
+    // 2. Append app-bundled WenQuanYi Micro Hei + iOS system CJK fonts
+    for (NSString *fp in fallbackPaths) {
+        if (fp.length > 0 && [fm fileExistsAtPath:fp] && ![paths containsObject:fp]) {
+            [paths addObject:fp];
+        }
+    }
+
+    NSString *firstFace = @"";
+    for (NSString *path in paths) {
+        const char *cpath = [path fileSystemRepresentation];
+        if (!cpath || cpath[0] == '\0') continue;
+        char faceBuf[256];
+        faceBuf[0] = '\0';
+        int count = lumina_krkr_register_system_font(cpath, faceBuf, (int)sizeof(faceBuf));
+        if (count > 0 && firstFace.length == 0 && faceBuf[0] != '\0') {
+            NSString *face = [NSString stringWithUTF8String:faceBuf];
+            if (face.length > 0) {
+                firstFace = face;
+            }
+        }
+    }
+    return firstFace;
+}
+
+@implementation LuminaKrkrRunner
+
+- (void)runOnRunLoop {
+    NSString *errorMsg = nil;
+    UIWindow *previousKeyWindow = nil;
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if ([scene isKindOfClass:[UIWindowScene class]]) {
+            for (UIWindow *win in ((UIWindowScene *)scene).windows) {
+                if (win.isKeyWindow) {
+                    previousKeyWindow = win;
+                    break;
+                }
+            }
+        }
+    }
+
+    char prevCwd[PATH_MAX];
+    BOOL hadPrevCwd = (getcwd(prevCwd, sizeof(prevCwd)) != NULL);
+    chdir([self.gameRoot fileSystemRepresentation]);
+
+    gKrkrWindowID.store(0);
+    gKrkrStretched.store(self.stretchFullscreen ? 1 : 0);
+    gKrkrEntryLabel = self.entryPath.lastPathComponent ?: @"";
+
+    SDL_SetMainReady();
+
+    // Configure AVAudioSession for exclusive Playback BEFORE FAudio opens SDL2 CoreAudio
+    @try {
+        AVAudioSession *audioSession = [AVAudioSession sharedInstance];
+        NSError *audioErr = nil;
+        [audioSession setCategory:AVAudioSessionCategoryPlayback
+                             mode:AVAudioSessionModeDefault
+                          options:0
+                            error:&audioErr];
+        [audioSession setActive:YES error:&audioErr];
+    } @catch (NSException *ex) {
+        (void)ex;
+    }
+
+    SDL_SetHint(SDL_HINT_AUDIO_CATEGORY, "AVAudioSessionCategoryPlayback");
+    SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "1");
+    SDL_SetHint(SDL_HINT_IOS_HIDE_HOME_INDICATOR, "2");
+
+    lumina_krkr_reset_session_state();
+    lumina_krkr_set_stretch(self.stretchFullscreen ? 1 : 0);
+    lumina_krkr_set_window_callback(luminaOnKrkrWindowCreated);
+
+    NSString *defaultFace = luminaKrkrRegisterAllFonts(self.gameRoot, self.fallbackFontPaths);
+    gKrkrFontLabel = defaultFace.length > 0 ? defaultFace : @"(未检测到字体)";
+
+    // Build virtual argv matching Windows / Kirikiroid2 layout:
+    // argv[0] = <gameRoot>/krkr.exe  -> sets System.exePath to <gameRoot>/ so sibling .xp3 files mount cleanly
+    // argv[1] = <entryPath>          -> 启动游戏.xp3 / data.xp3 / data/ / <gameRoot>
+    // argv[2] = -datapath=<saveDir>  -> isolated persistent save directory
+    // argv[3] = -deffont=<faceName>  -> verified FreeType CJK font
+    NSString *fakeExe = [self.gameRoot stringByAppendingPathComponent:@"krkr.exe"];
+    NSString *dataPathArg = [NSString stringWithFormat:@"-datapath=%@", self.saveDir];
+
+    std::vector<std::string> argStorage;
+    argStorage.push_back(std::string([fakeExe fileSystemRepresentation]));
+    argStorage.push_back(std::string([self.entryPath fileSystemRepresentation]));
+    argStorage.push_back(std::string([dataPathArg UTF8String]));
+    if (defaultFace.length > 0) {
+        NSString *defFontArg = [NSString stringWithFormat:@"-deffont=%@", defaultFace];
+        argStorage.push_back(std::string([defFontArg UTF8String]));
+    }
+
+    std::vector<char *> argvPtrs;
+    argvPtrs.reserve(argStorage.size() + 1);
+    for (auto &s : argStorage) {
+        argvPtrs.push_back(const_cast<char *>(s.c_str()));
+    }
+    argvPtrs.push_back(nullptr);
+
+    SDL_iPhoneSetEventPump(SDL_TRUE);
+    int exitCode = lumina_krkr_run_session((int)argStorage.size(), argvPtrs.data());
+    SDL_iPhoneSetEventPump(SDL_FALSE);
+
+    lumina_krkr_set_window_callback(nullptr);
+    gKrkrWindowID.store(0);
+
+    char errBuf[2048];
+    errBuf[0] = '\0';
+    lumina_krkr_get_last_error(errBuf, (int)sizeof(errBuf));
+    if (errBuf[0] != '\0') {
+        NSString *detail = [[NSString stringWithUTF8String:errBuf]
+            stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (detail.length > 0) {
+            errorMsg = [NSString stringWithFormat:@"KiriKiri2 / Z 运行出错：\n%@", detail];
+        }
+    } else if (exitCode != 0) {
+        char logBuf[1536];
+        logBuf[0] = '\0';
+        lumina_krkr_get_recent_log(logBuf, (int)sizeof(logBuf));
+        NSString *logStr = logBuf[0] ? [NSString stringWithUTF8String:logBuf] : @"";
+        errorMsg = logStr.length > 0
+            ? [NSString stringWithFormat:@"KiriKiri2 / Z 异常退出（状态码 %d）：\n%@", exitCode, logStr]
+            : [NSString stringWithFormat:@"KiriKiri2 / Z 异常退出（状态码 %d）。", exitCode];
+    }
+
+    if (hadPrevCwd) {
+        chdir(prevCwd);
+    }
+
+    gKrkrRunning.store(false);
+
+    if (previousKeyWindow) {
+        [previousKeyWindow makeKeyAndVisible];
+    }
+
+    void (^done)(NSString * _Nullable) = self.completion;
+    gActiveKrkrRunner = nil;
+    if (done) {
+        done(errorMsg);
+    }
+}
+
+@end
+
+@implementation LuminaKrkrBridge
+
++ (BOOL)isAvailable {
+    return YES;
+}
+
++ (void)launchGameAtPath:(NSString *)gameRoot
+               entryPath:(NSString *)entryPath
+                 saveDir:(NSString *)saveDir
+       fallbackFontPaths:(NSArray<NSString *> *)fallbackFontPaths
+       stretchFullscreen:(BOOL)stretchFullscreen
+           onWindowReady:(void (^ _Nullable)(UIWindow *sdlWindow))onWindowReady
+                  onExit:(void (^)(NSString * _Nullable errorMessage))completion {
+    bool expected = false;
+    if (!gKrkrRunning.compare_exchange_strong(expected, true)) {
+        if (completion) completion(@"已有 KiriKiri 游戏正在运行中。");
+        return;
+    }
+
+    LuminaKrkrRunner *runner = [[LuminaKrkrRunner alloc] init];
+    runner.gameRoot = gameRoot;
+    runner.entryPath = entryPath.length > 0 ? entryPath : gameRoot;
+    runner.saveDir = saveDir;
+    runner.fallbackFontPaths = fallbackFontPaths ?: @[];
+    runner.stretchFullscreen = stretchFullscreen;
+    runner.didNotifyWindowReady = NO;
+    runner.onWindowReady = onWindowReady;
+    runner.completion = completion;
+    gActiveKrkrRunner = runner;
+
+    // Schedule onto NSRunLoop directly (matching SDLUIKitDelegate) so dispatch_get_main_queue() stays unblocked
+    [runner performSelector:@selector(runOnRunLoop) withObject:nil afterDelay:0.05];
+}
+
++ (void)refreshOutputSize {
+    if ([NSThread isMainThread]) {
+        luminaKrkrRefreshMetricsMainThread();
+    }
+}
+
++ (void)injectMouseMoveNormX:(double)nx normY:(double)ny {
+    if (!gKrkrRunning.load()) return;
+    Uint32 winID = gKrkrWindowID.load();
+    if (winID == 0) return;
+
+    Sint32 px = 0, py = 0;
+    luminaKrkrResolveMouseCoords(nx, ny, &px, &py);
+
+    SDL_Event ev;
+    SDL_zero(ev);
+    ev.type = SDL_MOUSEMOTION;
+    ev.motion.timestamp = SDL_GetTicks();
+    ev.motion.windowID = winID;
+    ev.motion.x = px;
+    ev.motion.y = py;
+    SDL_PushEvent(&ev);
+}
+
++ (void)injectMouseButton:(int)button down:(BOOL)down normX:(double)nx normY:(double)ny {
+    if (!gKrkrRunning.load()) return;
+    Uint32 winID = gKrkrWindowID.load();
+    if (winID == 0) return;
+
+    Sint32 px = 0, py = 0;
+    luminaKrkrResolveMouseCoords(nx, ny, &px, &py);
+
+    SDL_Event ev;
+    SDL_zero(ev);
+    ev.type = down ? SDL_MOUSEBUTTONDOWN : SDL_MOUSEBUTTONUP;
+    ev.button.timestamp = SDL_GetTicks();
+    ev.button.windowID = winID;
+    ev.button.button = (Uint8)button;
+    ev.button.state = down ? SDL_PRESSED : SDL_RELEASED;
+    ev.button.clicks = 1;
+    ev.button.x = px;
+    ev.button.y = py;
+    SDL_PushEvent(&ev);
+}
+
++ (void)injectMouseWheelY:(int)dy {
+    if (!gKrkrRunning.load()) return;
+    Uint32 winID = gKrkrWindowID.load();
+    if (winID == 0) return;
+
+    SDL_Event ev;
+    SDL_zero(ev);
+    ev.type = SDL_MOUSEWHEEL;
+    ev.wheel.timestamp = SDL_GetTicks();
+    ev.wheel.windowID = winID;
+    ev.wheel.y = dy;
+    SDL_PushEvent(&ev);
+}
+
++ (void)injectKeySym:(int)sdlKeySym down:(BOOL)down {
+    if (!gKrkrRunning.load()) return;
+    Uint32 winID = gKrkrWindowID.load();
+
+    SDL_Event ev;
+    SDL_zero(ev);
+    ev.type = down ? SDL_KEYDOWN : SDL_KEYUP;
+    ev.key.timestamp = SDL_GetTicks();
+    ev.key.windowID = winID;
+    ev.key.state = down ? SDL_PRESSED : SDL_RELEASED;
+    ev.key.keysym.sym = (SDL_Keycode)sdlKeySym;
+    ev.key.keysym.scancode = SDL_GetScancodeFromKey((SDL_Keycode)sdlKeySym);
+    SDL_PushEvent(&ev);
+}
+
++ (void)toggleStretchFullscreen {
+    if (!gKrkrRunning.load()) return;
+    int next = gKrkrStretched.load() ? 0 : 1;
+    gKrkrStretched.store(next);
+    lumina_krkr_set_stretch(next);
+    if ([NSThread isMainThread]) {
+        luminaKrkrRefreshMetricsMainThread();
+    }
+}
+
++ (void)requestQuit {
+    if (!gKrkrRunning.load()) return;
+    lumina_krkr_request_quit();
+}
+
++ (NSString *)liveDiagnosticsSummary {
+    NSMutableString *out = [NSMutableString string];
+    NSString *ver = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"?";
+    NSString *bld = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleVersion"] ?: @"?";
+    [out appendFormat:@"LuminaVN v%@ (Build %@) | KiriKiri2/Z 原生内核 (krkrsdl2)\n", ver, bld];
+    [out appendFormat:@"入口封包/目录: %@ | 默认字体: %@\n",
+     gKrkrEntryLabel.length > 0 ? gKrkrEntryLabel : @"(未知)",
+     gKrkrFontLabel.length > 0 ? gKrkrFontLabel : @"(未加载)"];
+
+    if ([NSThread isMainThread]) {
+        luminaKrkrRefreshMetricsMainThread();
+    }
+    [out appendFormat:@"画布: %dx%d -> 输出 %dx%d (窗口 %dx%d pt, %@)\n",
+     gKrkrLogW.load(), gKrkrLogH.load(),
+     gKrkrOutW.load(), gKrkrOutH.load(),
+     gKrkrWinW.load(), gKrkrWinH.load(),
+     gKrkrStretched.load() ? @"拉伸铺满" : @"自然原比例"];
+
+    AVAudioSession *session = [AVAudioSession sharedInstance];
+    NSMutableArray<NSString *> *outputs = [NSMutableArray array];
+    for (AVAudioSessionPortDescription *p in session.currentRoute.outputs) {
+        [outputs addObject:p.portType ?: @"unknown"];
+    }
+    [out appendFormat:@"iOS音频会话: %@ | 采样率=%.0fHz | 音量=%.0f%% | 输出=%@\n",
+     session.category ?: @"?",
+     session.sampleRate,
+     session.outputVolume * 100.0f,
+     outputs.count > 0 ? [outputs componentsJoinedByString:@","] : @"无"];
+
+    [out appendString:@"内置静态插件: KAGParser, wuvorbis, wutcwf, extrans, fstat, json, varfile, scriptsEx, saveStruct, csvParser, layerExBTOA\n"];
+
+    char logBuf[2500];
+    logBuf[0] = '\0';
+    lumina_krkr_get_recent_log(logBuf, (int)sizeof(logBuf));
+    NSString *recentLog = logBuf[0] ? [NSString stringWithUTF8String:logBuf] : @"";
+    [out appendFormat:@"最近引擎日志:\n%@", recentLog.length > 0 ? recentLog : @"(无日志)"];
+    return out;
+}
+
+@end
+
+#else
+
+@implementation LuminaKrkrBridge
+
++ (BOOL)isAvailable {
+    return NO;
+}
+
++ (void)launchGameAtPath:(NSString *)gameRoot
+               entryPath:(NSString *)entryPath
+                 saveDir:(NSString *)saveDir
+       fallbackFontPaths:(NSArray<NSString *> *)fallbackFontPaths
+       stretchFullscreen:(BOOL)stretchFullscreen
+           onWindowReady:(void (^ _Nullable)(UIWindow *sdlWindow))onWindowReady
+                  onExit:(void (^)(NSString * _Nullable errorMessage))completion {
+    if (completion) completion(@"当前构建未启用 krkrsdl2 原生 C++ 内核。");
+}
+
++ (void)refreshOutputSize {}
++ (void)injectMouseMoveNormX:(double)nx normY:(double)ny {}
++ (void)injectMouseButton:(int)button down:(BOOL)down normX:(double)nx normY:(double)ny {}
++ (void)injectMouseWheelY:(int)dy {}
++ (void)injectKeySym:(int)sdlKeySym down:(BOOL)down {}
++ (void)toggleStretchFullscreen {}
++ (void)requestQuit {}
++ (NSString *)liveDiagnosticsSummary { return @"krkrsdl2 原生内核未启用"; }
+
+@end
+
+#endif

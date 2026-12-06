@@ -85,8 +85,8 @@ struct SettingsView: View {
 
                     Toggle("游玩时保持屏幕常亮", isOn: $store.settings.keepScreenAwake)
                     Toggle("拉伸铺满全屏（默认保持游戏原比例）", isOn: $store.settings.stretchFullscreen)
-                    Toggle("ONS 默认启用虚拟鼠标", isOn: $store.settings.virtualMouseEnabled)
-                    Toggle("显示底部快捷控制栏（KAG3）", isOn: $store.settings.showControlBar)
+                    Toggle("默认启用虚拟鼠标（ONS / KRKR）", isOn: $store.settings.virtualMouseEnabled)
+                    Toggle("显示底部快捷控制栏（轻量 KAG3）", isOn: $store.settings.showControlBar)
                 }
 
                 Section("导入游戏指引") {
@@ -111,9 +111,10 @@ struct SettingsView: View {
                             .foregroundStyle(LuminaOnsYuriBridge.isAvailable() ? .green : .orange)
                     }
                     HStack {
-                        Text("KiriKiri / KAG3 + XP3 + TLG5/6")
+                        Text("KiriKiri2 / Z 原生 C++ 内核 (krkrsdl2)")
                         Spacer()
-                        Text("内置就绪").foregroundStyle(.green)
+                        Text(LuminaKrkrBridge.isAvailable() ? "已启用 (Metal + TJS2 + 12插件)" : "轻量回退模式")
+                            .foregroundStyle(LuminaKrkrBridge.isAvailable() ? .green : .orange)
                     }
                     HStack {
                         Text("HTML5 / TyranoScript (WKWebView)")
@@ -142,8 +143,8 @@ struct SettingsView: View {
     }
 
     private static var appVersionLabel: String {
-        let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.0.4"
-        let bld = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "8"
+        let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.1.0"
+        let bld = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "9"
         return "v\(ver) (Build \(bld))"
     }
 }

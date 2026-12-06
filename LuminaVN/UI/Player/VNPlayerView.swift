@@ -296,6 +296,8 @@ struct VNPlayerContainerView: View {
                 WebVNPlayerScreen(game: game, gameRoot: rootURL, store: store, onExit: onExit)
             } else if game.engine == .onscripter && LuminaOnsYuriBridge.isAvailable() {
                 OnsYuriPlayerScreen(game: game, gameRoot: rootURL, store: store, onExit: onExit)
+            } else if game.engine == .kirikiri && LuminaKrkrBridge.isAvailable() {
+                KiriKiriPlayerRouterView(game: game, gameRoot: rootURL, store: store, onExit: onExit)
             } else {
                 NativeVNPlayerView(game: game, gameRoot: rootURL, store: store, onExit: onExit)
             }
@@ -410,10 +412,247 @@ private struct OnsYuriPlayerScreen: View {
             onWindowReady: { sdlWindow in
                 VirtualMouseOverlayManager.shared.attach(
                     to: sdlWindow,
+                    engine: .onsYuri,
                     initialVirtualMouse: useVirtualMouse,
                     initialStretch: stretch,
                     onExitRequested: {
                         LuminaOnsYuriBridge.requestQuit()
+                    }
+                )
+            },
+            onExit: { err in
+                VirtualMouseOverlayManager.shared.hide()
+                let elapsed = Date().timeIntervalSince(sessionStart)
+                store.recordPlaySession(gameID: game.id, durationSeconds: elapsed)
+                if let err, !err.isEmpty {
+                    errorMessage = err
+                } else {
+                    finishAndExit()
+                }
+            }
+        )
+    }
+
+    private func finishAndExit() {
+        VirtualMouseOverlayManager.shared.hide()
+        UIApplication.shared.isIdleTimerDisabled = false
+        AppDelegate.resetToFlexibleOrientation()
+        onExit()
+    }
+}
+
+private struct KiriKiriEntryResolver {
+    struct Resolution {
+        let useNativeKrkr: Bool
+        let entryPath: String
+    }
+
+    static func resolve(game: VNGame, gameRoot: URL) -> Resolution {
+        // Built-in Swift demo only has lightweight .ks scripts without startup.tjs
+        if game.isBuiltinDemo {
+            return Resolution(useNativeKrkr: false, entryPath: gameRoot.path)
+        }
+
+        let fm = FileManager.default
+        let topItems = (try? fm.contentsOfDirectory(
+            at: gameRoot,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        )) ?? []
+
+        // 1. Loose startup.tjs directly inside gameRoot
+        if topItems.contains(where: { $0.lastPathComponent.lowercased() == "startup.tjs" }) {
+            return Resolution(useNativeKrkr: true, entryPath: gameRoot.path)
+        }
+
+        // 2. Loose data/startup.tjs
+        if let dataDir = topItems.first(where: { $0.lastPathComponent.lowercased() == "data" }) {
+            if let dataItems = try? fm.contentsOfDirectory(atPath: dataDir.path),
+               dataItems.contains(where: { $0.lowercased() == "startup.tjs" }) {
+                return Resolution(useNativeKrkr: true, entryPath: dataDir.path)
+            }
+        }
+
+        // 3. Scan top-level .xp3 archives (Kirikiroid2 convention: 启动游戏.xp3 / data.xp3 / patch*.xp3)
+        let xp3Files = topItems.filter { $0.pathExtension.lowercased() == "xp3" }
+        if !xp3Files.isEmpty {
+            let prioritized = xp3Files.sorted { a, b in
+                let sa = xp3PriorityScore(a.lastPathComponent)
+                let sb = xp3PriorityScore(b.lastPathComponent)
+                if sa != sb { return sa < sb }
+                return a.lastPathComponent.localizedCaseInsensitiveCompare(b.lastPathComponent) == .orderedAscending
+            }
+
+            for url in prioritized {
+                if let arc = XP3Archive(url: url) {
+                    let hasStartup = arc.allNormalizedPaths.contains { path in
+                        let lower = path.lowercased()
+                        return lower == "startup.tjs" || lower.hasSuffix("/startup.tjs")
+                    }
+                    if hasStartup {
+                        return Resolution(useNativeKrkr: true, entryPath: url.path)
+                    }
+                }
+            }
+
+            // Even if startup.tjs lives in a special/protected XP3 archive, pass best launcher archive to krkrsdl2
+            if let best = prioritized.first {
+                return Resolution(useNativeKrkr: true, entryPath: best.path)
+            }
+        }
+
+        // 4. Pure loose .ks script directory without startup.tjs or .xp3 -> Swift KAG3 fallback
+        return Resolution(useNativeKrkr: false, entryPath: gameRoot.path)
+    }
+
+    private static func xp3PriorityScore(_ filename: String) -> Int {
+        let lower = filename.lowercased()
+        if lower.contains("启动") || lower.contains("start") || lower.contains("boot") || lower.contains("launcher") {
+            return 0
+        }
+        if lower == "data.xp3" {
+            return 1
+        }
+        if lower.hasPrefix("patch") {
+            return 2
+        }
+        if lower == "script.xp3" || lower == "scenario.xp3" || lower == "system.xp3" {
+            return 3
+        }
+        return 10
+    }
+}
+
+private struct KiriKiriPlayerRouterView: View {
+    let game: VNGame
+    let gameRoot: URL
+    @ObservedObject var store: GameLibraryStore
+    let onExit: () -> Void
+
+    private let resolution: KiriKiriEntryResolver.Resolution
+
+    init(game: VNGame, gameRoot: URL, store: GameLibraryStore, onExit: @escaping () -> Void) {
+        self.game = game
+        self.gameRoot = gameRoot
+        self.store = store
+        self.onExit = onExit
+        self.resolution = KiriKiriEntryResolver.resolve(game: game, gameRoot: gameRoot)
+    }
+
+    var body: some View {
+        if resolution.useNativeKrkr {
+            KrkrSDL2PlayerScreen(
+                game: game,
+                gameRoot: gameRoot,
+                entryPath: resolution.entryPath,
+                store: store,
+                onExit: onExit
+            )
+        } else {
+            NativeVNPlayerView(game: game, gameRoot: gameRoot, store: store, onExit: onExit)
+        }
+    }
+}
+
+private struct KrkrSDL2PlayerScreen: View {
+    let game: VNGame
+    let gameRoot: URL
+    let entryPath: String
+    @ObservedObject var store: GameLibraryStore
+    let onExit: () -> Void
+
+    @State private var sessionStart = Date()
+    @State private var errorMessage: String?
+    @State private var didLaunch = false
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+
+            if let error = errorMessage {
+                VStack(spacing: 14) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.largeTitle)
+                        .foregroundStyle(.orange)
+                    Text("KiriKiri 游戏已停止")
+                        .font(.headline)
+                        .foregroundStyle(.white)
+                    ScrollView {
+                        Text(error)
+                            .font(.footnote)
+                            .foregroundStyle(.white.opacity(0.88))
+                            .multilineTextAlignment(.leading)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(maxWidth: 420, maxHeight: 160)
+                    HStack(spacing: 12) {
+                        Button("复制错误") {
+                            UIPasteboard.general.string = error
+                        }
+                        .buttonStyle(.bordered)
+                        Button("返回游戏库") {
+                            finishAndExit()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(LuminaTheme.accent)
+                    }
+                }
+                .padding(22)
+                .background(LuminaTheme.surface, in: RoundedRectangle(cornerRadius: 18))
+            } else {
+                VStack(spacing: 12) {
+                    ProgressView()
+                        .tint(LuminaTheme.accent)
+                    Text("正在启动 KiriKiri2 / Z 原生引擎 (krkrsdl2)...")
+                        .font(.subheadline)
+                        .foregroundStyle(.white.opacity(0.85))
+                }
+            }
+        }
+        .statusBarHidden(true)
+        .onAppear {
+            guard !didLaunch else { return }
+            didLaunch = true
+            sessionStart = Date()
+            UIApplication.shared.isIdleTimerDisabled = store.settings.keepScreenAwake
+            AppDelegate.applyOrientation(store.settings.playerOrientation)
+
+            // Wait briefly for rotation geometry to settle before SDL2 creates its Metal window
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.30) {
+                launchKrkrSDL2()
+            }
+        }
+        .onDisappear {
+            VirtualMouseOverlayManager.shared.hide()
+            UIApplication.shared.isIdleTimerDisabled = false
+            AppDelegate.resetToFlexibleOrientation()
+        }
+    }
+
+    private func launchKrkrSDL2() {
+        let saveDir = store.savesRootURL
+            .appendingPathComponent("KrkrSDL2_\(game.id.uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: saveDir, withIntermediateDirectories: true)
+
+        let fallbackFonts = SystemFontHelper.resolveCJKFallbackFontPaths()
+        let stretch = store.settings.stretchFullscreen
+        let useVirtualMouse = store.settings.virtualMouseEnabled
+
+        LuminaKrkrBridge.launchGame(
+            atPath: gameRoot.path,
+            entryPath: entryPath,
+            saveDir: saveDir.path,
+            fallbackFontPaths: fallbackFonts,
+            stretchFullscreen: stretch,
+            onWindowReady: { sdlWindow in
+                VirtualMouseOverlayManager.shared.attach(
+                    to: sdlWindow,
+                    engine: .krkrSDL2,
+                    initialVirtualMouse: useVirtualMouse,
+                    initialStretch: stretch,
+                    onExitRequested: {
+                        LuminaKrkrBridge.requestQuit()
                     }
                 )
             },

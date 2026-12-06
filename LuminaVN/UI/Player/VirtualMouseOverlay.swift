@@ -1,5 +1,59 @@
 import UIKit
 
+enum NativeSDLEngineKind {
+    case onsYuri
+    case krkrSDL2
+
+    func refreshOutputSize() {
+        switch self {
+        case .onsYuri: LuminaOnsYuriBridge.refreshOutputSize()
+        case .krkrSDL2: LuminaKrkrBridge.refreshOutputSize()
+        }
+    }
+
+    func injectMouseMoveNormX(_ nx: Double, normY ny: Double) {
+        switch self {
+        case .onsYuri: LuminaOnsYuriBridge.injectMouseMoveNormX(nx, normY: ny)
+        case .krkrSDL2: LuminaKrkrBridge.injectMouseMoveNormX(nx, normY: ny)
+        }
+    }
+
+    func injectMouseButton(_ button: Int32, down: Bool, normX nx: Double, normY ny: Double) {
+        switch self {
+        case .onsYuri: LuminaOnsYuriBridge.injectMouseButton(button, down: down, normX: nx, normY: ny)
+        case .krkrSDL2: LuminaKrkrBridge.injectMouseButton(button, down: down, normX: nx, normY: ny)
+        }
+    }
+
+    func injectMouseWheelY(_ dy: Int32) {
+        switch self {
+        case .onsYuri: LuminaOnsYuriBridge.injectMouseWheelY(dy)
+        case .krkrSDL2: LuminaKrkrBridge.injectMouseWheelY(dy)
+        }
+    }
+
+    func injectKeySym(_ key: Int32, down: Bool) {
+        switch self {
+        case .onsYuri: LuminaOnsYuriBridge.injectKeySym(key, down: down)
+        case .krkrSDL2: LuminaKrkrBridge.injectKeySym(key, down: down)
+        }
+    }
+
+    func toggleStretchFullscreen() {
+        switch self {
+        case .onsYuri: LuminaOnsYuriBridge.toggleStretchFullscreen()
+        case .krkrSDL2: LuminaKrkrBridge.toggleStretchFullscreen()
+        }
+    }
+
+    func liveDiagnosticsSummary() -> String {
+        switch self {
+        case .onsYuri: return LuminaOnsYuriBridge.liveDiagnosticsSummary()
+        case .krkrSDL2: return LuminaKrkrBridge.liveDiagnosticsSummary()
+        }
+    }
+}
+
 /// Manages the Virtual Mouse (Trackpad) + Collapsible Corner Control Overlay attached directly
 /// onto SDL2's native Metal UIWindow (`SDL_uikitwindow.rootViewController.view`).
 /// Attaching directly inside SDL's window guarantees zero multi-window focus issues, exact
@@ -12,6 +66,7 @@ final class VirtualMouseOverlayManager {
 
     func attach(
         to sdlWindow: UIWindow,
+        engine: NativeSDLEngineKind = .onsYuri,
         initialVirtualMouse: Bool,
         initialStretch: Bool,
         onExitRequested: @escaping () -> Void
@@ -21,6 +76,7 @@ final class VirtualMouseOverlayManager {
         let hostView: UIView = sdlWindow.rootViewController?.view ?? sdlWindow
         let overlay = VirtualMouseOverlayView(
             frame: hostView.bounds,
+            engine: engine,
             initialVirtualMouse: initialVirtualMouse,
             initialStretch: initialStretch,
             onExitRequested: onExitRequested
@@ -160,6 +216,7 @@ private final class VirtualTrackpadView: UIView {
 }
 
 private final class VirtualMouseOverlayView: UIView {
+    private let engine: NativeSDLEngineKind
     private var isVirtualMouseEnabled: Bool
     private var isMenuExpanded: Bool = false
     private var isStretchEnabled: Bool
@@ -197,10 +254,12 @@ private final class VirtualMouseOverlayView: UIView {
 
     init(
         frame: CGRect,
+        engine: NativeSDLEngineKind,
         initialVirtualMouse: Bool,
         initialStretch: Bool,
         onExitRequested: @escaping () -> Void
     ) {
+        self.engine = engine
         self.isVirtualMouseEnabled = initialVirtualMouse
         self.isStretchEnabled = initialStretch
         self.onExitRequested = onExitRequested
@@ -218,7 +277,7 @@ private final class VirtualMouseOverlayView: UIView {
         refreshUIState()
 
         if isVirtualMouseEnabled {
-            LuminaOnsYuriBridge.injectMouseMoveNormX(Double(cursorNorm.x), normY: Double(cursorNorm.y))
+            engine.injectMouseMoveNormX(Double(cursorNorm.x), normY: Double(cursorNorm.y))
         }
     }
 
@@ -229,7 +288,7 @@ private final class VirtualMouseOverlayView: UIView {
     override func layoutSubviews() {
         super.layoutSubviews()
         trackpadView.frame = bounds
-        LuminaOnsYuriBridge.refreshOutputSize()
+        engine.refreshOutputSize()
         updateCursorFrame()
     }
 
@@ -274,7 +333,7 @@ private final class VirtualMouseOverlayView: UIView {
     func cleanupSkipIfActive() {
         if isSkipHeld {
             isSkipHeld = false
-            LuminaOnsYuriBridge.injectKeySym(sdlkLCTRL, down: false)
+            engine.injectKeySym(sdlkLCTRL, down: false)
         }
     }
 
@@ -303,7 +362,7 @@ private final class VirtualMouseOverlayView: UIView {
             self.cursorNorm.x = max(0.0, min(1.0, self.cursorNorm.x + (dx * sensitivity) / w))
             self.cursorNorm.y = max(0.0, min(1.0, self.cursorNorm.y + (dy * sensitivity) / h))
             self.updateCursorFrame()
-            LuminaOnsYuriBridge.injectMouseMoveNormX(Double(self.cursorNorm.x), normY: Double(self.cursorNorm.y))
+            self.engine.injectMouseMoveNormX(Double(self.cursorNorm.x), normY: Double(self.cursorNorm.y))
         }
 
         trackpadView.onLeftClick = { [weak self] in
@@ -616,9 +675,10 @@ private final class VirtualMouseOverlayView: UIView {
             performClick(button: 3)
         } else {
             let esc = sdlkEscape
-            LuminaOnsYuriBridge.injectKeySym(esc, down: true)
+            let eng = engine
+            eng.injectKeySym(esc, down: true)
             inputReleaseQueue.asyncAfter(deadline: .now() + 0.04) {
-                LuminaOnsYuriBridge.injectKeySym(esc, down: false)
+                eng.injectKeySym(esc, down: false)
             }
         }
         if isMenuExpanded {
@@ -630,12 +690,13 @@ private final class VirtualMouseOverlayView: UIView {
     private func performClick(button: Int32) {
         let nx = Double(cursorNorm.x)
         let ny = Double(cursorNorm.y)
+        let eng = engine
         cursorView.pulseClick()
-        LuminaOnsYuriBridge.injectMouseMoveNormX(nx, normY: ny)
-        LuminaOnsYuriBridge.injectMouseButton(button, down: true, normX: nx, normY: ny)
+        eng.injectMouseMoveNormX(nx, normY: ny)
+        eng.injectMouseButton(button, down: true, normX: nx, normY: ny)
         // Use thread-safe background queue so SDL_MOUSEBUTTONUP ALWAYS wakes SDL_WaitEvent on time
         inputReleaseQueue.asyncAfter(deadline: .now() + 0.04) {
-            LuminaOnsYuriBridge.injectMouseButton(button, down: false, normX: nx, normY: ny)
+            eng.injectMouseButton(button, down: false, normX: nx, normY: ny)
         }
     }
 
@@ -649,7 +710,7 @@ private final class VirtualMouseOverlayView: UIView {
         isMenuExpanded = false
         refreshUIState()
         if isVirtualMouseEnabled {
-            LuminaOnsYuriBridge.injectMouseMoveNormX(Double(cursorNorm.x), normY: Double(cursorNorm.y))
+            engine.injectMouseMoveNormX(Double(cursorNorm.x), normY: Double(cursorNorm.y))
         }
     }
 
@@ -660,36 +721,37 @@ private final class VirtualMouseOverlayView: UIView {
 
     @objc private func toggleStretchMode() {
         isStretchEnabled.toggle()
-        LuminaOnsYuriBridge.toggleStretchFullscreen()
+        engine.toggleStretchFullscreen()
         isMenuExpanded = false
         refreshUIState()
     }
 
     @objc private func toggleSkipMode() {
         isSkipHeld.toggle()
-        LuminaOnsYuriBridge.injectKeySym(sdlkLCTRL, down: isSkipHeld)
+        engine.injectKeySym(sdlkLCTRL, down: isSkipHeld)
         isMenuExpanded = false
         refreshUIState()
     }
 
     @objc private func triggerAutoKey() {
         let keyA = sdlkA
-        LuminaOnsYuriBridge.injectKeySym(keyA, down: true)
+        let eng = engine
+        eng.injectKeySym(keyA, down: true)
         inputReleaseQueue.asyncAfter(deadline: .now() + 0.04) {
-            LuminaOnsYuriBridge.injectKeySym(keyA, down: false)
+            eng.injectKeySym(keyA, down: false)
         }
         isMenuExpanded = false
         refreshUIState()
     }
 
     @objc private func triggerWheelUp() {
-        LuminaOnsYuriBridge.injectMouseWheelY(1)
+        engine.injectMouseWheelY(1)
         isMenuExpanded = false
         refreshUIState()
     }
 
     @objc private func openDiagnostics() {
-        diagTextView.text = LuminaOnsYuriBridge.liveDiagnosticsSummary()
+        diagTextView.text = engine.liveDiagnosticsSummary()
         isMenuExpanded = false
         isDiagVisible = true
         refreshUIState()
