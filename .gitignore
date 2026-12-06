@@ -8,3 +8,4 @@ DerivedData/
 .thirdparty_build/
 LuminaVN/Vendor/
 LuminaVN/Core/Decoders/ThirdParty/stb_vorbis.c
+LuminaVN/Resources/Fonts/

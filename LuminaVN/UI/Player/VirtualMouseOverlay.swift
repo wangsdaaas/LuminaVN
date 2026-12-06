@@ -1,85 +1,181 @@
 import UIKit
 
-/// Floating Virtual Mouse (Trackpad) + Collapsible Corner Control Overlay rendered in its own UIWindow
-/// above SDL2's native Metal full-screen window so the original game fills 100% of the screen.
+/// Manages the Virtual Mouse (Trackpad) + Collapsible Corner Control Overlay attached directly
+/// onto SDL2's native Metal UIWindow (`SDL_uikitwindow.rootViewController.view`).
+/// Attaching directly inside SDL's window guarantees zero multi-window focus issues, exact
+/// landscape coordinate alignment, and instant synchronous touch delivery even inside SDL_WaitEvent.
 @MainActor
 final class VirtualMouseOverlayManager {
     static let shared = VirtualMouseOverlayManager()
 
-    private var overlayWindow: PassThroughOverlayWindow?
-    private var overlayVC: VirtualMouseOverlayViewController?
+    private weak var overlayView: VirtualMouseOverlayView?
 
-    func show(
+    func attach(
+        to sdlWindow: UIWindow,
         initialVirtualMouse: Bool,
         initialStretch: Bool,
         onExitRequested: @escaping () -> Void
     ) {
         hide()
 
-        guard let scene = activeWindowScene() else { return }
-        let window = PassThroughOverlayWindow(windowScene: scene)
-        window.frame = scene.coordinateSpace.bounds
-        window.windowLevel = UIWindow.Level.normal + 5
-        window.backgroundColor = .clear
-
-        let vc = VirtualMouseOverlayViewController(
+        let hostView: UIView = sdlWindow.rootViewController?.view ?? sdlWindow
+        let overlay = VirtualMouseOverlayView(
+            frame: hostView.bounds,
             initialVirtualMouse: initialVirtualMouse,
             initialStretch: initialStretch,
             onExitRequested: onExitRequested
         )
-        window.rootViewController = vc
-        window.isHidden = false
+        overlay.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        hostView.addSubview(overlay)
+        hostView.bringSubviewToFront(overlay)
 
-        self.overlayWindow = window
-        self.overlayVC = vc
+        self.overlayView = overlay
     }
 
     func hide() {
-        overlayVC?.cleanupSkipIfActive()
-        overlayWindow?.isHidden = true
-        overlayWindow?.rootViewController = nil
-        overlayWindow = nil
-        overlayVC = nil
+        overlayView?.cleanupSkipIfActive()
+        overlayView?.removeFromSuperview()
+        overlayView = nil
+    }
+}
+
+/// Direct-touch trackpad surface using raw UIResponder touch methods (no UIPanGestureRecognizer lag)
+/// so cursor tracking stays 60/120fps responsive while OnscripterYuri pumps events via SDL_WaitEvent.
+private final class VirtualTrackpadView: UIView {
+    var onTouchBegan: (() -> Bool)?   // returns true if tap only dismissed an open menu
+    var onCursorDelta: ((CGFloat, CGFloat) -> Void)?
+    var onLeftClick: (() -> Void)?
+    var onRightClick: (() -> Void)?
+
+    private var activeTouches = Set<UITouch>()
+    private weak var primaryTouch: UITouch?
+    private var lastPrimaryPoint: CGPoint = .zero
+    private var totalTravel: CGFloat = 0
+    private var maxTouchCount: Int = 0
+    private var gestureStartTime: TimeInterval = 0
+    private var swallowedForMenuDismiss: Bool = false
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isMultipleTouchEnabled = true
+        isExclusiveTouch = false
     }
 
-    private func activeWindowScene() -> UIWindowScene? {
-        for scene in UIApplication.shared.connectedScenes {
-            if let ws = scene as? UIWindowScene, ws.activationState == .foregroundActive {
-                return ws
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        let wasEmpty = activeTouches.isEmpty
+        for t in touches {
+            activeTouches.insert(t)
+        }
+        if wasEmpty {
+            gestureStartTime = CACurrentMediaTime()
+            totalTravel = 0
+            maxTouchCount = activeTouches.count
+            swallowedForMenuDismiss = onTouchBegan?() ?? false
+            if let first = touches.first {
+                primaryTouch = first
+                lastPrimaryPoint = first.location(in: self)
+            }
+        } else {
+            maxTouchCount = max(maxTouchCount, activeTouches.count)
+            if primaryTouch == nil, let first = activeTouches.first {
+                primaryTouch = first
+                lastPrimaryPoint = first.location(in: self)
             }
         }
-        return UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
     }
-}
 
-/// Custom UIWindow that passes touches straight through to SDL2 in Direct Touch mode,
-/// while intercepting touches cleanly over the floating control pill/panel or Virtual Mouse trackpad.
-private final class PassThroughOverlayWindow: UIWindow {
-    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
-        guard let vc = rootViewController as? VirtualMouseOverlayViewController else {
-            return nil
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard !swallowedForMenuDismiss else { return }
+
+        if primaryTouch == nil, let anyTouch = activeTouches.first {
+            primaryTouch = anyTouch
+            lastPrimaryPoint = anyTouch.location(in: self)
         }
-        return vc.resolveHitTest(point: point, in: self, with: event)
+
+        guard let primary = primaryTouch, touches.contains(primary) else { return }
+        let cur = primary.location(in: self)
+        let dx = cur.x - lastPrimaryPoint.x
+        let dy = cur.y - lastPrimaryPoint.y
+        lastPrimaryPoint = cur
+
+        let step = hypot(dx, dy)
+        totalTravel += step
+
+        // Move cursor on single-finger drag (ignore micro-jitter during 2-finger right-click tap)
+        if activeTouches.count == 1 && (dx != 0 || dy != 0) {
+            onCursorDelta?(dx, dy)
+        }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        for t in touches {
+            activeTouches.remove(t)
+            if t === primaryTouch {
+                primaryTouch = nil
+            }
+        }
+
+        if let nextPrimary = activeTouches.first {
+            primaryTouch = nextPrimary
+            lastPrimaryPoint = nextPrimary.location(in: self)
+            return
+        }
+
+        let elapsed = CACurrentMediaTime() - gestureStartTime
+        let dismissedMenu = swallowedForMenuDismiss
+        let peakCount = maxTouchCount
+        let travel = totalTravel
+
+        totalTravel = 0
+        maxTouchCount = 0
+        swallowedForMenuDismiss = false
+
+        guard !dismissedMenu else { return }
+
+        if peakCount >= 2 && travel < 26 && elapsed < 0.45 {
+            onRightClick?()
+        } else if peakCount == 1 && travel < 14 && elapsed < 0.40 {
+            onLeftClick?()
+        }
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        for t in touches {
+            activeTouches.remove(t)
+            if t === primaryTouch {
+                primaryTouch = nil
+            }
+        }
+        if activeTouches.isEmpty {
+            totalTravel = 0
+            maxTouchCount = 0
+            swallowedForMenuDismiss = false
+        }
     }
 }
 
-private final class VirtualMouseOverlayViewController: UIViewController {
+private final class VirtualMouseOverlayView: UIView {
     private var isVirtualMouseEnabled: Bool
     private var isMenuExpanded: Bool = false
     private var isStretchEnabled: Bool
     private var isSkipHeld: Bool = false
     private var showMouseSideButtons: Bool = true
 
-    // Normalized cursor position [0..1]
+    // Normalized cursor position [0..1] across SDL Metal view
     private var cursorNorm = CGPoint(x: 0.5, y: 0.5)
-    private var lastPanPoint: CGPoint?
 
-    private let trackpadView = UIView()
+    private let trackpadView = VirtualTrackpadView()
     private let cursorView = MouseCursorView()
     private let togglePillButton = UIButton(type: .system)
     private let menuStack = UIStackView()
     private let menuContainer = UIVisualEffectView(effect: UIBlurEffect(style: .systemUltraThinMaterialDark))
     private let sideButtonsContainer = UIStackView()
+    private let hintLabel = UILabel()
 
     private var modeMenuButton: UIButton?
     private var stretchMenuButton: UIButton?
@@ -93,10 +189,11 @@ private final class VirtualMouseOverlayViewController: UIViewController {
     private let sdlkEscape: Int32 = 27
     private let sdlkA: Int32 = 97
 
-    override var prefersStatusBarHidden: Bool { true }
-    override var prefersHomeIndicatorAutoHidden: Bool { true }
+    // Dedicated high-priority background queue for button-up / key-up delivery (SDL_PushEvent is thread-safe)
+    private let inputReleaseQueue = DispatchQueue.global(qos: .userInteractive)
 
     init(
+        frame: CGRect,
         initialVirtualMouse: Bool,
         initialStretch: Bool,
         onExitRequested: @escaping () -> Void
@@ -104,56 +201,60 @@ private final class VirtualMouseOverlayViewController: UIViewController {
         self.isVirtualMouseEnabled = initialVirtualMouse
         self.isStretchEnabled = initialStretch
         self.onExitRequested = onExitRequested
-        super.init(nibName: nil, bundle: nil)
+        super.init(frame: frame)
+
+        backgroundColor = .clear
+        isOpaque = false
+
+        setupTrackpad()
+        setupCursor()
+        setupSideMouseButtons()
+        setupFloatingCornerMenu()
+        setupHintBanner()
+        refreshUIState()
+
+        if isVirtualMouseEnabled {
+            LuminaOnsYuriBridge.injectMouseMoveNormX(Double(cursorNorm.x), normY: Double(cursorNorm.y))
+        }
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
 
-    override func viewDidLoad() {
-        super.viewDidLoad()
-        view.backgroundColor = .clear
-
-        setupTrackpad()
-        setupCursor()
-        setupSideMouseButtons()
-        setupFloatingCornerMenu()
-        refreshUIState()
-    }
-
-    override func viewDidLayoutSubviews() {
-        super.viewDidLayoutSubviews()
-        trackpadView.frame = view.bounds
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        trackpadView.frame = bounds
+        LuminaOnsYuriBridge.refreshOutputSize()
         updateCursorFrame()
     }
 
-    func resolveHitTest(point: CGPoint, in window: UIWindow, with event: UIEvent?) -> UIView? {
-        let localPt = view.convert(point, from: window)
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        guard !isHidden, alpha > 0.01 else { return nil }
 
-        // 1. Always allow interaction with the floating corner toggle button
-        if togglePillButton.frame.insetBy(dx: -8, dy: -8).contains(localPt) {
+        // 1. Always allow interaction with the floating corner toggle button (generous hit area)
+        if togglePillButton.frame.insetBy(dx: -10, dy: -10).contains(point) {
             return togglePillButton
         }
 
         // 2. Allow interaction with expanded floating menu panel
-        if isMenuExpanded && !menuContainer.isHidden && menuContainer.frame.contains(localPt) {
-            let subPt = menuContainer.convert(localPt, from: view)
+        if isMenuExpanded && !menuContainer.isHidden && menuContainer.frame.contains(point) {
+            let subPt = menuContainer.convert(point, from: self)
             return menuContainer.hitTest(subPt, with: event) ?? menuContainer
         }
 
         // 3. Allow interaction with side mouse Left/Right quick buttons when visible
-        if isVirtualMouseEnabled && showMouseSideButtons && !sideButtonsContainer.isHidden && sideButtonsContainer.frame.contains(localPt) {
-            let subPt = sideButtonsContainer.convert(localPt, from: view)
+        if isVirtualMouseEnabled && showMouseSideButtons && !sideButtonsContainer.isHidden && sideButtonsContainer.frame.contains(point) {
+            let subPt = sideButtonsContainer.convert(point, from: self)
             return sideButtonsContainer.hitTest(subPt, with: event)
         }
 
-        // 4. In Virtual Mouse mode, capture all remaining touches on the full-screen trackpad
+        // 4. In Virtual Mouse mode, capture remaining touches on the full-screen trackpad
         if isVirtualMouseEnabled {
             return trackpadView
         }
 
-        // 5. In Direct Touch mode, pass touch directly through to SDL2's Metal game window!
+        // 5. In Direct Touch mode, let touches fall straight through to SDL_uikitmetalview!
         return nil
     }
 
@@ -167,30 +268,44 @@ private final class VirtualMouseOverlayViewController: UIViewController {
     // MARK: - Setup
 
     private func setupTrackpad() {
-        trackpadView.backgroundColor = .clear
-        trackpadView.isMultipleTouchEnabled = true
-        view.addSubview(trackpadView)
+        trackpadView.frame = bounds
+        trackpadView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        addSubview(trackpadView)
 
-        let pan = UIPanGestureRecognizer(target: self, action: #selector(handleTrackpadPan(_:)))
-        pan.minimumNumberOfTouches = 1
-        pan.maximumNumberOfTouches = 1
-        trackpadView.addGestureRecognizer(pan)
+        trackpadView.onTouchBegan = { [weak self] in
+            guard let self else { return false }
+            if self.isMenuExpanded {
+                self.isMenuExpanded = false
+                self.refreshUIState()
+                return true
+            }
+            return false
+        }
 
-        let singleTap = UITapGestureRecognizer(target: self, action: #selector(handleTrackpadLeftClick(_:)))
-        singleTap.numberOfTapsRequired = 1
-        singleTap.numberOfTouchesRequired = 1
-        trackpadView.addGestureRecognizer(singleTap)
+        trackpadView.onCursorDelta = { [weak self] dx, dy in
+            guard let self else { return }
+            let w = max(1.0, self.bounds.width)
+            let h = max(1.0, self.bounds.height)
+            let sensitivity: CGFloat = 1.30
+            self.cursorNorm.x = max(0.0, min(1.0, self.cursorNorm.x + (dx * sensitivity) / w))
+            self.cursorNorm.y = max(0.0, min(1.0, self.cursorNorm.y + (dy * sensitivity) / h))
+            self.updateCursorFrame()
+            LuminaOnsYuriBridge.injectMouseMoveNormX(Double(self.cursorNorm.x), normY: Double(self.cursorNorm.y))
+        }
 
-        let twoFingerTap = UITapGestureRecognizer(target: self, action: #selector(handleTrackpadRightClick(_:)))
-        twoFingerTap.numberOfTapsRequired = 1
-        twoFingerTap.numberOfTouchesRequired = 2
-        trackpadView.addGestureRecognizer(twoFingerTap)
+        trackpadView.onLeftClick = { [weak self] in
+            self?.performClick(button: 1)
+        }
+
+        trackpadView.onRightClick = { [weak self] in
+            self?.performClick(button: 3)
+        }
     }
 
     private func setupCursor() {
         cursorView.frame = CGRect(x: 0, y: 0, width: 26, height: 32)
         cursorView.isUserInteractionEnabled = false
-        view.addSubview(cursorView)
+        addSubview(cursorView)
     }
 
     private func setupSideMouseButtons() {
@@ -206,11 +321,11 @@ private final class VirtualMouseOverlayViewController: UIViewController {
 
         sideButtonsContainer.addArrangedSubview(leftBtn)
         sideButtonsContainer.addArrangedSubview(rightBtn)
-        view.addSubview(sideButtonsContainer)
+        addSubview(sideButtonsContainer)
 
         NSLayoutConstraint.activate([
-            sideButtonsContainer.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -14),
-            sideButtonsContainer.centerYAnchor.constraint(equalTo: view.centerYAnchor, constant: 24)
+            sideButtonsContainer.trailingAnchor.constraint(equalTo: safeAreaLayoutGuide.trailingAnchor, constant: -14),
+            sideButtonsContainer.centerYAnchor.constraint(equalTo: centerYAnchor, constant: 24)
         ])
     }
 
@@ -224,7 +339,7 @@ private final class VirtualMouseOverlayViewController: UIViewController {
         togglePillButton.layer.borderColor = UIColor.white.withAlphaComponent(0.28).cgColor
         togglePillButton.translatesAutoresizingMaskIntoConstraints = false
         togglePillButton.addTarget(self, action: #selector(toggleMenuExpanded), for: .touchUpInside)
-        view.addSubview(togglePillButton)
+        addSubview(togglePillButton)
 
         menuContainer.layer.cornerRadius = 14
         menuContainer.clipsToBounds = true
@@ -232,22 +347,22 @@ private final class VirtualMouseOverlayViewController: UIViewController {
         menuContainer.layer.borderColor = UIColor.white.withAlphaComponent(0.20).cgColor
         menuContainer.translatesAutoresizingMaskIntoConstraints = false
         menuContainer.isHidden = true
-        view.addSubview(menuContainer)
+        addSubview(menuContainer)
 
         menuStack.axis = .vertical
         menuStack.spacing = 6
         menuStack.translatesAutoresizingMaskIntoConstraints = false
         menuContainer.contentView.addSubview(menuStack)
 
-        let modeBtn = makeMenuRowButton(title: "虚拟鼠标：开", icon: "computermouse.fill")
+        let modeBtn = makeMenuRowButton(title: "操作：虚拟鼠标", icon: "computermouse.fill")
         modeBtn.addTarget(self, action: #selector(toggleMouseMode), for: .touchUpInside)
         modeMenuButton = modeBtn
 
-        let sideBtn = makeMenuRowButton(title: "左右键悬浮：开", icon: "hand.tap")
+        let sideBtn = makeMenuRowButton(title: "侧边左右键：显示", icon: "hand.tap")
         sideBtn.addTarget(self, action: #selector(toggleSideButtons), for: .touchUpInside)
         sideButtonsToggleButton = sideBtn
 
-        let stretchBtn = makeMenuRowButton(title: "画面：铺满全屏", icon: "arrow.up.left.and.arrow.down.right")
+        let stretchBtn = makeMenuRowButton(title: "画面：原比例", icon: "aspectratio")
         stretchBtn.addTarget(self, action: #selector(toggleStretchMode), for: .touchUpInside)
         stretchMenuButton = stretchBtn
 
@@ -272,20 +387,49 @@ private final class VirtualMouseOverlayViewController: UIViewController {
         }
 
         NSLayoutConstraint.activate([
-            togglePillButton.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 10),
-            togglePillButton.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -14),
+            togglePillButton.topAnchor.constraint(equalTo: safeAreaLayoutGuide.topAnchor, constant: 10),
+            togglePillButton.trailingAnchor.constraint(equalTo: safeAreaLayoutGuide.trailingAnchor, constant: -14),
             togglePillButton.widthAnchor.constraint(equalToConstant: 36),
             togglePillButton.heightAnchor.constraint(equalToConstant: 36),
 
             menuContainer.topAnchor.constraint(equalTo: togglePillButton.bottomAnchor, constant: 8),
             menuContainer.trailingAnchor.constraint(equalTo: togglePillButton.trailingAnchor),
-            menuContainer.widthAnchor.constraint(equalToConstant: 186),
+            menuContainer.widthAnchor.constraint(equalToConstant: 192),
 
             menuStack.topAnchor.constraint(equalTo: menuContainer.contentView.topAnchor, constant: 8),
             menuStack.bottomAnchor.constraint(equalTo: menuContainer.contentView.bottomAnchor, constant: -8),
             menuStack.leadingAnchor.constraint(equalTo: menuContainer.contentView.leadingAnchor, constant: 8),
             menuStack.trailingAnchor.constraint(equalTo: menuContainer.contentView.trailingAnchor, constant: -8)
         ])
+    }
+
+    private func setupHintBanner() {
+        hintLabel.text = "  滑动移动鼠标 · 轻点左键 · 双指轻点右键  "
+        hintLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        hintLabel.textColor = .white
+        hintLabel.backgroundColor = UIColor.black.withAlphaComponent(0.62)
+        hintLabel.layer.cornerRadius = 13
+        hintLabel.clipsToBounds = true
+        hintLabel.isUserInteractionEnabled = false
+        hintLabel.translatesAutoresizingMaskIntoConstraints = false
+        hintLabel.isHidden = !isVirtualMouseEnabled
+        addSubview(hintLabel)
+
+        NSLayoutConstraint.activate([
+            hintLabel.topAnchor.constraint(equalTo: safeAreaLayoutGuide.topAnchor, constant: 12),
+            hintLabel.centerXAnchor.constraint(equalTo: centerXAnchor),
+            hintLabel.heightAnchor.constraint(equalToConstant: 26)
+        ])
+
+        if isVirtualMouseEnabled {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+                UIView.animate(withDuration: 0.35, animations: {
+                    self?.hintLabel.alpha = 0
+                }, completion: { _ in
+                    self?.hintLabel.isHidden = true
+                })
+            }
+        }
     }
 
     private func makeThumbButton(title: String, icon: String) -> UIButton {
@@ -354,7 +498,7 @@ private final class VirtualMouseOverlayViewController: UIViewController {
         )
         updateMenuRowTitle(
             stretchMenuButton,
-            title: isStretchEnabled ? "画面：全屏铺满" : "画面：原比例",
+            title: isStretchEnabled ? "画面：拉伸铺满" : "画面：自然原比例",
             active: isStretchEnabled
         )
         updateMenuRowTitle(
@@ -365,54 +509,18 @@ private final class VirtualMouseOverlayViewController: UIViewController {
     }
 
     private func updateCursorFrame() {
-        let w = max(1, view.bounds.width)
-        let h = max(1, view.bounds.height)
-        let x = cursorNorm.x * w
-        let y = cursorNorm.y * h
+        let w = max(1, bounds.width)
+        let h = max(1, bounds.height)
+        // Arrow tip in MouseCursorView.draw(_:) is at (2, 2)
+        let x = cursorNorm.x * w - 2
+        let y = cursorNorm.y * h - 2
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         cursorView.frame = CGRect(x: x, y: y, width: 26, height: 32)
+        CATransaction.commit()
     }
 
-    // MARK: - Gestures & Actions
-
-    @objc private func handleTrackpadPan(_ gesture: UIPanGestureRecognizer) {
-        let pt = gesture.location(in: trackpadView)
-        switch gesture.state {
-        case .began:
-            lastPanPoint = pt
-            if isMenuExpanded {
-                isMenuExpanded = false
-                refreshUIState()
-            }
-        case .changed:
-            if let prev = lastPanPoint {
-                let w = max(1, view.bounds.width)
-                let h = max(1, view.bounds.height)
-                let sensitivity: CGFloat = 1.25
-                let dx = ((pt.x - prev.x) * sensitivity) / w
-                let dy = ((pt.y - prev.y) * sensitivity) / h
-                cursorNorm.x = max(0.0, min(1.0, cursorNorm.x + dx))
-                cursorNorm.y = max(0.0, min(1.0, cursorNorm.y + dy))
-                updateCursorFrame()
-                LuminaOnsYuriBridge.injectMouseMoveNormX(Double(cursorNorm.x), normY: Double(cursorNorm.y))
-            }
-            lastPanPoint = pt
-        default:
-            lastPanPoint = nil
-        }
-    }
-
-    @objc private func handleTrackpadLeftClick(_ gesture: UITapGestureRecognizer) {
-        if isMenuExpanded {
-            isMenuExpanded = false
-            refreshUIState()
-            return
-        }
-        performClick(button: 1)
-    }
-
-    @objc private func handleTrackpadRightClick(_ gesture: UITapGestureRecognizer) {
-        performClick(button: 3)
-    }
+    // MARK: - Actions
 
     @objc private func tapLeftClickButton() {
         performClick(button: 1)
@@ -422,9 +530,10 @@ private final class VirtualMouseOverlayViewController: UIViewController {
         if isVirtualMouseEnabled {
             performClick(button: 3)
         } else {
-            LuminaOnsYuriBridge.injectKeySym(sdlkEscape, down: true)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) {
-                LuminaOnsYuriBridge.injectKeySym(self.sdlkEscape, down: false)
+            let esc = sdlkEscape
+            LuminaOnsYuriBridge.injectKeySym(esc, down: true)
+            inputReleaseQueue.asyncAfter(deadline: .now() + 0.04) {
+                LuminaOnsYuriBridge.injectKeySym(esc, down: false)
             }
         }
         if isMenuExpanded {
@@ -439,7 +548,8 @@ private final class VirtualMouseOverlayViewController: UIViewController {
         cursorView.pulseClick()
         LuminaOnsYuriBridge.injectMouseMoveNormX(nx, normY: ny)
         LuminaOnsYuriBridge.injectMouseButton(button, down: true, normX: nx, normY: ny)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+        // Use thread-safe background queue so SDL_MOUSEBUTTONUP ALWAYS wakes SDL_WaitEvent on time
+        inputReleaseQueue.asyncAfter(deadline: .now() + 0.04) {
             LuminaOnsYuriBridge.injectMouseButton(button, down: false, normX: nx, normY: ny)
         }
     }
@@ -478,9 +588,10 @@ private final class VirtualMouseOverlayViewController: UIViewController {
     }
 
     @objc private func triggerAutoKey() {
-        LuminaOnsYuriBridge.injectKeySym(sdlkA, down: true)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-            LuminaOnsYuriBridge.injectKeySym(self.sdlkA, down: false)
+        let keyA = sdlkA
+        LuminaOnsYuriBridge.injectKeySym(keyA, down: true)
+        inputReleaseQueue.asyncAfter(deadline: .now() + 0.04) {
+            LuminaOnsYuriBridge.injectKeySym(keyA, down: false)
         }
         isMenuExpanded = false
         refreshUIState()
@@ -536,10 +647,10 @@ private final class MouseCursorView: UIView {
     }
 
     func pulseClick() {
-        UIView.animate(withDuration: 0.07, animations: {
+        UIView.animate(withDuration: 0.06, animations: {
             self.transform = CGAffineTransform(scaleX: 0.84, y: 0.84)
         }, completion: { _ in
-            UIView.animate(withDuration: 0.10) {
+            UIView.animate(withDuration: 0.09) {
                 self.transform = .identity
             }
         })

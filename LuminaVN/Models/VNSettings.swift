@@ -17,6 +17,8 @@ enum VNOrientationPreference: String, Codable, CaseIterable, Identifiable {
 }
 
 struct VNSettings: Codable, Equatable {
+    /// Internal schema version so v2.0.1 upgrades cleanly reset stretchFullscreen back to natural aspect ratio
+    var settingsSchemaVersion: Int = 2
     /// Characters per second for typewriter effect (120+ means instant)
     var textSpeedCPS: Double = 45.0
     /// Delay in seconds before auto-advancing after line finishes
@@ -37,8 +39,8 @@ struct VNSettings: Codable, Equatable {
     var keepScreenAwake: Bool = true
     /// Show virtual shortcut controls overlay
     var showControlBar: Bool = true
-    /// Stretch game canvas to fill entire screen edge-to-edge
-    var stretchFullscreen: Bool = true
+    /// Stretch game canvas edge-to-edge (false by default to preserve natural game aspect ratio)
+    var stretchFullscreen: Bool = false
     /// Enable Virtual Mouse trackpad mode by default when launching ONScripter games
     var virtualMouseEnabled: Bool = true
 
@@ -48,6 +50,8 @@ struct VNSettings: Codable, Equatable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        let savedSchema = try c.decodeIfPresent(Int.self, forKey: .settingsSchemaVersion) ?? 1
+        settingsSchemaVersion = 2
         textSpeedCPS = try c.decodeIfPresent(Double.self, forKey: .textSpeedCPS) ?? 45.0
         autoPlayDelay = try c.decodeIfPresent(Double.self, forKey: .autoPlayDelay) ?? 2.0
         bgmVolume = try c.decodeIfPresent(Double.self, forKey: .bgmVolume) ?? 0.85
@@ -58,7 +62,12 @@ struct VNSettings: Codable, Equatable {
         playerOrientation = try c.decodeIfPresent(VNOrientationPreference.self, forKey: .playerOrientation) ?? .landscape
         keepScreenAwake = try c.decodeIfPresent(Bool.self, forKey: .keepScreenAwake) ?? true
         showControlBar = try c.decodeIfPresent(Bool.self, forKey: .showControlBar) ?? true
-        stretchFullscreen = try c.decodeIfPresent(Bool.self, forKey: .stretchFullscreen) ?? true
+        if savedSchema < 2 {
+            // Migrate v2.0.0 users back to natural game resolution aspect ratio by default
+            stretchFullscreen = false
+        } else {
+            stretchFullscreen = try c.decodeIfPresent(Bool.self, forKey: .stretchFullscreen) ?? false
+        }
         virtualMouseEnabled = try c.decodeIfPresent(Bool.self, forKey: .virtualMouseEnabled) ?? true
     }
 }

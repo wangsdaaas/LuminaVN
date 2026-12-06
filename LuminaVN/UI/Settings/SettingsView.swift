@@ -84,7 +84,7 @@ struct SettingsView: View {
                     }
 
                     Toggle("游玩时保持屏幕常亮", isOn: $store.settings.keepScreenAwake)
-                    Toggle("默认全屏铺满显示", isOn: $store.settings.stretchFullscreen)
+                    Toggle("拉伸铺满全屏（默认保持游戏原比例）", isOn: $store.settings.stretchFullscreen)
                     Toggle("ONS 默认启用虚拟鼠标", isOn: $store.settings.virtualMouseEnabled)
                     Toggle("显示底部快捷控制栏（KAG3）", isOn: $store.settings.showControlBar)
                 }

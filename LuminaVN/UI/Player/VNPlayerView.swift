@@ -332,25 +332,35 @@ private struct OnsYuriPlayerScreen: View {
             Color.black.ignoresSafeArea()
 
             if let error = errorMessage {
-                VStack(spacing: 16) {
+                VStack(spacing: 14) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.largeTitle)
                         .foregroundStyle(.orange)
                     Text("游戏已停止")
                         .font(.headline)
                         .foregroundStyle(.white)
-                    Text(error)
-                        .font(.footnote)
-                        .foregroundStyle(.white.opacity(0.85))
-                        .multilineTextAlignment(.center)
-                        .frame(maxWidth: 360)
-                    Button("返回游戏库") {
-                        finishAndExit()
+                    ScrollView {
+                        Text(error)
+                            .font(.footnote)
+                            .foregroundStyle(.white.opacity(0.88))
+                            .multilineTextAlignment(.leading)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(LuminaTheme.accent)
+                    .frame(maxWidth: 420, maxHeight: 160)
+                    HStack(spacing: 12) {
+                        Button("复制错误") {
+                            UIPasteboard.general.string = error
+                        }
+                        .buttonStyle(.bordered)
+                        Button("返回游戏库") {
+                            finishAndExit()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(LuminaTheme.accent)
+                    }
                 }
-                .padding(24)
+                .padding(22)
                 .background(LuminaTheme.surface, in: RoundedRectangle(cornerRadius: 18))
             } else {
                 VStack(spacing: 12) {
@@ -387,34 +397,37 @@ private struct OnsYuriPlayerScreen: View {
             .appendingPathComponent("OnsYuri_\(game.id.uuidString)", isDirectory: true)
         try? FileManager.default.createDirectory(at: saveDir, withIntermediateDirectories: true)
 
-        let fallbackFont = SystemFontHelper.resolveCJKFallbackFontPath()
+        let fallbackFonts = SystemFontHelper.resolveCJKFallbackFontPaths()
         let stretch = store.settings.stretchFullscreen
         let useVirtualMouse = store.settings.virtualMouseEnabled
-
-        VirtualMouseOverlayManager.shared.show(
-            initialVirtualMouse: useVirtualMouse,
-            initialStretch: stretch,
-            onExitRequested: {
-                LuminaOnsYuriBridge.requestQuit()
-            }
-        )
 
         LuminaOnsYuriBridge.launchGame(
             atPath: gameRoot.path,
             saveDir: saveDir.path,
-            fallbackFontPath: fallbackFont,
+            fallbackFontPaths: fallbackFonts,
             encoding: game.encoding.rawValue,
-            stretchFullscreen: stretch
-        ) { err in
-            VirtualMouseOverlayManager.shared.hide()
-            let elapsed = Date().timeIntervalSince(sessionStart)
-            store.recordPlaySession(gameID: game.id, durationSeconds: elapsed)
-            if let err, !err.isEmpty {
-                errorMessage = err
-            } else {
-                finishAndExit()
+            stretchFullscreen: stretch,
+            onWindowReady: { sdlWindow in
+                VirtualMouseOverlayManager.shared.attach(
+                    to: sdlWindow,
+                    initialVirtualMouse: useVirtualMouse,
+                    initialStretch: stretch,
+                    onExitRequested: {
+                        LuminaOnsYuriBridge.requestQuit()
+                    }
+                )
+            },
+            onExit: { err in
+                VirtualMouseOverlayManager.shared.hide()
+                let elapsed = Date().timeIntervalSince(sessionStart)
+                store.recordPlaySession(gameID: game.id, durationSeconds: elapsed)
+                if let err, !err.isEmpty {
+                    errorMessage = err
+                } else {
+                    finishAndExit()
+                }
             }
-        }
+        )
     }
 
     private func finishAndExit() {

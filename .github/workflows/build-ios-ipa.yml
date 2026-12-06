@@ -39,11 +39,14 @@ jobs:
         if: steps.cache-onsyuri.outputs.cache-hit != 'true'
         run: bash scripts/build_onsyuri_ios.sh
 
-      - name: Fetch stb_vorbis (for KAG3 OGG Audio Bridge)
+      - name: Fetch stb_vorbis (for KAG3 OGG Audio Bridge) & Bundled CJK Fallback Font
         run: |
-          mkdir -p LuminaVN/Core/Decoders/ThirdParty
+          mkdir -p LuminaVN/Core/Decoders/ThirdParty LuminaVN/Resources/Fonts
           curl -fsSL https://raw.githubusercontent.com/nothings/stb/master/stb_vorbis.c \
             -o LuminaVN/Core/Decoders/ThirdParty/stb_vorbis.c || echo "Warning: stb_vorbis fetch skipped"
+          curl -fsSL https://raw.githubusercontent.com/anthonyfok/fonts-wqy-microhei/master/wqy-microhei.ttc \
+            -o LuminaVN/Resources/Fonts/fallback_cjk.ttc
+          ls -lh LuminaVN/Resources/Fonts/fallback_cjk.ttc
 
       - name: Apply Custom Bundle ID (if provided)
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.bundle_id != '' }}
@@ -74,12 +77,12 @@ jobs:
           mkdir -p build/Payload
           cp -R build/LuminaVN.xcarchive/Products/Applications/LuminaVN.app build/Payload/
           cd build
-          zip -qry LuminaVN-2.0.0-ios-unsigned.ipa Payload
-          ls -lh LuminaVN-2.0.0-ios-unsigned.ipa
+          zip -qry LuminaVN-2.0.1-ios-unsigned.ipa Payload
+          ls -lh LuminaVN-2.0.1-ios-unsigned.ipa
 
       - name: Upload Unsigned IPA Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: LuminaVN-2.0.0-ios-unsigned-ipa
-          path: build/LuminaVN-2.0.0-ios-unsigned.ipa
+          name: LuminaVN-2.0.1-ios-unsigned-ipa
+          path: build/LuminaVN-2.0.1-ios-unsigned.ipa
           retention-days: 30

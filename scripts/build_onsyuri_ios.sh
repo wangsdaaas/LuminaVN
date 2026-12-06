@@ -210,7 +210,7 @@ inline void lumina_ons_safe_exit(int code) {
 }
 EOF
 
-# Patch OnscripterYuri for iOS virtual mouse support, clean window destroy, runtime stretch toggle, and safe exit()
+# Patch OnscripterYuri for iOS virtual mouse support, clean font loading, error capture, runtime stretch toggle, and safe exit()
 python3 - "${WORK_DIR}/src/OnscripterYuri/src/onsyuri" <<'PYEOF'
 import os, re, sys
 src_dir = sys.argv[1]
@@ -227,20 +227,209 @@ for root_d, _, files in os.walk(src_dir):
             open(fp, 'w', encoding='utf-8').write(patched)
             print("Patched safe exit in", fn)
 
-# 1. Enable SDL_MOUSEMOTION / SDL_MOUSEBUTTONDOWN / SDL_MOUSEBUTTONUP / SDL_MOUSEWHEEL on iOS
+# 0b. Capture utils::printError output into g_lumina_last_error so exact C++ errors surface on iOS
+utils_h_path = os.path.join(src_dir, 'Utils.h')
+utils_h = open(utils_h_path, encoding='utf-8', errors='replace').read()
+if 'g_lumina_last_error' not in utils_h:
+    old_ext = 'extern std::string g_stderrpath;'
+    new_ext = 'extern std::string g_stderrpath;\nextern std::string g_lumina_last_error;'
+    assert old_ext in utils_h, "g_stderrpath not found in Utils.h"
+    utils_h = utils_h.replace(old_ext, new_ext, 1)
+
+    old_pe = 'inline void printError(const char *format, ...){\n\t\tva_list ap;\n\t\tva_start(ap, format);'
+    new_pe = '''inline void printError(const char *format, ...){
+\t\tva_list ap;
+\t\tva_start(ap, format);
+\t\t{
+\t\t\tchar lbuf[1024];
+\t\t\tva_list ap_cap;
+\t\t\tva_copy(ap_cap, ap);
+\t\t\tint n = vsnprintf(lbuf, sizeof(lbuf), format, ap_cap);
+\t\t\tva_end(ap_cap);
+\t\t\tif (n > 0) {
+\t\t\t\tg_lumina_last_error.append(lbuf, (size_t)(n < (int)sizeof(lbuf) ? n : (int)sizeof(lbuf) - 1));
+\t\t\t\tif (g_lumina_last_error.size() > 1024) {
+\t\t\t\t\tg_lumina_last_error.erase(0, g_lumina_last_error.size() - 1024);
+\t\t\t\t}
+\t\t\t}
+\t\t}'''
+    # Handle both LF and CRLF in Utils.h safely
+    utils_h_lf = utils_h.replace('\r\n', '\n')
+    assert old_pe in utils_h_lf, "printError marker not found in Utils.h"
+    utils_h_lf = utils_h_lf.replace(old_pe, new_pe, 1)
+    open(utils_h_path, 'w', encoding='utf-8').write(utils_h_lf)
+    print("Patched Utils.h to capture printError into g_lumina_last_error.")
+
+# 0c. Fix upstream FontInfo.cpp double-use of SDL_RWops with SDL_TRUE, key cache by path+size, and add clearFontCache()
+font_h_path = os.path.join(src_dir, 'FontInfo.h')
+font_h = open(font_h_path, encoding='utf-8', errors='replace').read().replace('\r\n', '\n')
+if 'clearFontCache' not in font_h:
+    marker_fh = '    void *openFont( char *font_file, int ratio1, int ratio2 );'
+    assert marker_fh in font_h, "openFont decl not found in FontInfo.h"
+    font_h = font_h.replace(
+        marker_fh,
+        marker_fh + '\n    static void clearFontCache();',
+        1
+    )
+    open(font_h_path, 'w', encoding='utf-8').write(font_h)
+    print("Patched FontInfo.h with clearFontCache().")
+
+font_cpp_path = os.path.join(src_dir, 'FontInfo.cpp')
+font_cpp = open(font_cpp_path, encoding='utf-8', errors='replace').read().replace('\r\n', '\n')
+if 'clearFontCache' not in font_cpp:
+    old_fc_struct = '''static struct FontContainer{
+    FontContainer *next;
+    int size;
+    TTF_Font *font[2];'''
+    new_fc_struct = '''static struct FontContainer{
+    FontContainer *next;
+    int size;
+    char font_name[1024];
+    TTF_Font *font[2];'''
+    assert old_fc_struct in font_cpp, "FontContainer struct marker not found in FontInfo.cpp"
+    font_cpp = font_cpp.replace(old_fc_struct, new_fc_struct, 1)
+
+    old_fc_ctor = '''        size = 0;
+        next = NULL;
+        font[0] = font[1] = NULL;'''
+    new_fc_ctor = '''        size = 0;
+        font_name[0] = '\\0';
+        next = NULL;
+        font[0] = font[1] = NULL;'''
+    assert old_fc_ctor in font_cpp, "FontContainer ctor marker not found in FontInfo.cpp"
+    font_cpp = font_cpp.replace(old_fc_ctor, new_fc_ctor, 1)
+
+    # Replace FontInfo::openFont completely with a leak-free, double-free-free implementation
+    fn_start = font_cpp.find('void *FontInfo::openFont( char *font_file, int ratio1, int ratio2 )')
+    fn_end = font_cpp.find('void FontInfo::setTateyokoMode(', fn_start)
+    assert fn_start != -1 and fn_end != -1, "openFont bounds not found in FontInfo.cpp"
+    replacement_open_font = '''void FontInfo::clearFontCache()
+{
+    FontContainer *fc = root_font_container.next;
+    while (fc) {
+        FontContainer *next = fc->next;
+        if (fc->font[0]) { TTF_CloseFont(fc->font[0]); fc->font[0] = NULL; }
+        if (fc->font[1]) { TTF_CloseFont(fc->font[1]); fc->font[1] = NULL; }
+        delete fc;
+        fc = next;
+    }
+    root_font_container.next = NULL;
+    cache_font_file = NULL;
+    font_cache = NULL;
+    font_cache_size = 0;
+}
+
+void *FontInfo::openFont( char *font_file, int ratio1, int ratio2 )
+{
+    if ( font_file == NULL || font_file[0] == '\\0' ) return NULL;
+
+    int font_size;
+    if ( font_size_xy[0] < font_size_xy[1] )
+        font_size = font_size_xy[0];
+    else
+        font_size = font_size_xy[1];
+    if ( font_size < 1 ) font_size = 1;
+
+    FontContainer *fc = &root_font_container;
+    while( fc->next ){
+        if ( fc->next->size == font_size &&
+             fc->next->font[0] != NULL &&
+             strcmp(fc->next->font_name, font_file) == 0 ) break;
+        fc = fc->next;
+    }
+    if ( !fc->next ){
+        int pt_size = font_size * ratio1 / ratio2;
+        if ( pt_size < 1 ) pt_size = 1;
+
+        bool useFile = (cache_font_file == NULL || font_cache == NULL || strcmp(cache_font_file, font_file) != 0);
+        TTF_Font *f0 = NULL;
+        TTF_Font *f1 = NULL;
+        if (useFile) {
+            f0 = TTF_OpenFont(font_file, pt_size);
+            if (f0 != NULL) {
+                f1 = TTF_OpenFont(font_file, pt_size);
+            }
+        } else {
+            SDL_RWops *rw0 = SDL_RWFromConstMem(font_cache, font_cache_size);
+            if (rw0) f0 = TTF_OpenFontRW(rw0, SDL_TRUE, pt_size);
+            if (f0 != NULL) {
+                SDL_RWops *rw1 = SDL_RWFromConstMem(font_cache, font_cache_size);
+                if (rw1) f1 = TTF_OpenFontRW(rw1, SDL_TRUE, pt_size);
+            }
+        }
+
+        if (f0 == NULL) {
+            utils::printError("Open font[0] failed (%s, size=%d): %s\\n", font_file, pt_size, TTF_GetError());
+            return NULL;
+        }
+        if (f1 == NULL) {
+            utils::printError("Open font[1] failed (%s, size=%d): %s\\n", font_file, pt_size, TTF_GetError());
+            TTF_CloseFont(f0);
+            return NULL;
+        }
+        TTF_SetFontOutline(f1, 1);
+
+        fc->next = new FontContainer();
+        fc->next->size = font_size;
+        strncpy(fc->next->font_name, font_file, sizeof(fc->next->font_name) - 1);
+        fc->next->font_name[sizeof(fc->next->font_name) - 1] = '\\0';
+        fc->next->font[0] = f0;
+        fc->next->font[1] = f1;
+    }
+
+    ttf_font[0] = (void*)fc->next->font[0];
+    ttf_font[1] = (void*)fc->next->font[1];
+
+    return fc->next->font;
+}
+
+'''
+    font_cpp = font_cpp[:fn_start] + replacement_open_font + font_cpp[fn_end:]
+    open(font_cpp_path, 'w', encoding='utf-8').write(font_cpp)
+    print("Patched FontInfo.cpp with safe independent TTF_OpenFont and clearFontCache().")
+
+# 1. Enable SDL_MOUSEMOTION / SDL_MOUSEBUTTONDOWN / SDL_MOUSEBUTTONUP / SDL_MOUSEWHEEL on iOS,
+#    unconditional F10 stretch toggle (with black-bar clear), and SDL_WINDOWEVENT_SIZE_CHANGED
 ev_path = os.path.join(src_dir, 'ONScripter_event.cpp')
-ev = open(ev_path, encoding='utf-8', errors='replace').read()
+ev = open(ev_path, encoding='utf-8', errors='replace').read().replace('\r\n', '\n')
 old_guard = '#if !defined(ANDROID) && !defined(IOS) && !defined(WINRT)'
 new_guard = '#if !defined(ANDROID) && !defined(WINRT)'
 if old_guard in ev:
     ev = ev.replace(old_guard, new_guard, 1)
     print("Patched ONScripter_event.cpp to accept mouse/wheel events on iOS.")
 
-old_f10 = 'stretch_mode = !fullscreen_mode;'
-new_f10 = 'stretch_mode = !stretch_mode; calcRenderRect(); repaintCommand();'
-if old_f10 in ev:
-    ev = ev.replace(old_f10, new_f10, 1)
-    print("Patched ONScripter_event.cpp F10 stretch toggle.")
+old_keyup_hdr = '    if ( event->type == SDL_KEYUP ){'
+new_keyup_hdr = '''    if ( event->type == SDL_KEYUP ){
+      if (event->keysym.sym == SDLK_F10) {
+        stretch_mode = !stretch_mode;
+        fullscreen_mode = true;
+        calcRenderRect();
+        SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
+        SDL_RenderClear(renderer);
+        repaintCommand();
+        return false;
+      }'''
+if 'stretch_mode = !stretch_mode;' not in ev:
+    assert old_keyup_hdr in ev, "SDL_KEYUP block not found in ONScripter_event.cpp"
+    ev = ev.replace(old_keyup_hdr, new_keyup_hdr, 1)
+    print("Patched ONScripter_event.cpp unconditional F10 stretch toggle.")
+
+old_resize = '''              case SDL_WINDOWEVENT_RESIZED:
+                  calcRenderRect();
+                  repaintCommand();
+                  break;'''
+new_resize = '''              case SDL_WINDOWEVENT_SIZE_CHANGED:
+              case SDL_WINDOWEVENT_RESIZED:
+                  calcRenderRect();
+                  SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
+                  SDL_RenderClear(renderer);
+                  repaintCommand();
+                  break;'''
+if 'SDL_WINDOWEVENT_SIZE_CHANGED' not in ev:
+    assert old_resize in ev, "SDL_WINDOWEVENT_RESIZED block not found in ONScripter_event.cpp"
+    ev = ev.replace(old_resize, new_resize, 1)
+    print("Patched ONScripter_event.cpp SDL_WINDOWEVENT_SIZE_CHANGED handling.")
+
 open(ev_path, 'w', encoding='utf-8').write(ev)
 
 # 1b. Fix upstream OnscripterYuri typo in playAVI() where loop_flag is undeclared on iOS
@@ -253,25 +442,26 @@ if avi_idx != -1:
     open(snd_path, 'w', encoding='utf-8').write(head + tail)
     print("Patched ONScripter_sound.cpp playAVI iOS loop_flag typo.")
 
-# 2. Ensure ONScripter::quit() is idempotent, destroys SDL_Window cleanly, and expose public Lumina helpers
+# 2. Ensure ONScripter::quit() is idempotent, clears font cache, destroys SDL_Window cleanly, and expose public Lumina helpers
 ons_h_path = os.path.join(src_dir, 'ONScripter.h')
 ons_h = open(ons_h_path, encoding='utf-8', errors='replace').read()
-if 'luminaGetOutputSize' not in ons_h:
+if 'luminaGetSDLWindow' not in ons_h:
     target = 'void setFullscreenMode(int mode=0);'
     inject = '''void setFullscreenMode(int mode=0);
     bool lumina_did_quit = false;
     void luminaQuit();
-    void luminaGetOutputSize(int *outW, int *outH);'''
+    void luminaGetOutputSize(int *outW, int *outH);
+    SDL_Window *luminaGetSDLWindow();'''
     assert target in ons_h, "void setFullscreenMode(int mode=0); not found in ONScripter.h"
     ons_h = ons_h.replace(target, inject, 1)
     open(ons_h_path, 'w', encoding='utf-8').write(ons_h)
     print("Patched ONScripter.h with public Lumina helper declarations.")
 
 ons_cpp_path = os.path.join(src_dir, 'ONScripter.cpp')
-ons_cpp = open(ons_cpp_path, encoding='utf-8', errors='replace').read()
-if 'luminaGetOutputSize' not in ons_cpp:
+ons_cpp = open(ons_cpp_path, encoding='utf-8', errors='replace').read().replace('\r\n', '\n')
+if 'luminaGetSDLWindow' not in ons_cpp:
     old_quit_hdr = 'void ONScripter::quit()\n{'
-    new_quit_hdr = 'void ONScripter::quit()\n{\n    if (lumina_did_quit) return;\n    lumina_did_quit = true;'
+    new_quit_hdr = 'void ONScripter::quit()\n{\n    if (lumina_did_quit) return;\n    lumina_did_quit = true;\n    FontInfo::clearFontCache();'
     if old_quit_hdr in ons_cpp:
         ons_cpp = ons_cpp.replace(old_quit_hdr, new_quit_hdr, 1)
     old_quit = '    SDL_DestroyRenderer(renderer);\n    SDL_Quit();'
@@ -287,8 +477,20 @@ void ONScripter::luminaQuit() {
 }
 
 void ONScripter::luminaGetOutputSize(int *outW, int *outH) {
+    if (renderer) {
+        int rw = 0, rh = 0;
+        if (SDL_GetRendererOutputSize(renderer, &rw, &rh) == 0 && rw > 0 && rh > 0) {
+            if (outW) *outW = rw;
+            if (outH) *outH = rh;
+            return;
+        }
+    }
     if (outW) *outW = device_width > 0 ? device_width : screen_device_width;
     if (outH) *outH = device_height > 0 ? device_height : screen_device_height;
+}
+
+SDL_Window *ONScripter::luminaGetSDLWindow() {
+    return window;
 }
 '''
     open(ons_cpp_path, 'w', encoding='utf-8').write(ons_cpp)
