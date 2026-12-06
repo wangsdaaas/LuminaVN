@@ -3,7 +3,9 @@
 
 #if defined(LUMINA_HAS_ONSYURI) && LUMINA_HAS_ONSYURI
 
-#define SDL_MAIN_HANDLED
+#ifndef SDL_MAIN_HANDLED
+#define SDL_MAIN_HANDLED 1
+#endif
 #include <SDL2/SDL.h>
 #include <onsyuri/LuminaOnsCompat.hpp>
 #include <onsyuri/ONScripter.h>
@@ -132,7 +134,7 @@ static void luminaResolvePixelCoords(double nx, double ny, Sint32 *outX, Sint32 
         // Guarantee full SDL cleanup even if exited early via exception
         gActiveOns = nullptr;
         try {
-            ons->quit();
+            ons->luminaQuit();
         } catch (...) {
             SDL_Quit();
         }

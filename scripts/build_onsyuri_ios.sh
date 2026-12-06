@@ -253,18 +253,19 @@ if avi_idx != -1:
     open(snd_path, 'w', encoding='utf-8').write(head + tail)
     print("Patched ONScripter_sound.cpp playAVI iOS loop_flag typo.")
 
-# 2. Ensure ONScripter::quit() is idempotent, destroys SDL_Window cleanly, and add luminaGetOutputSize helper
+# 2. Ensure ONScripter::quit() is idempotent, destroys SDL_Window cleanly, and expose public Lumina helpers
 ons_h_path = os.path.join(src_dir, 'ONScripter.h')
 ons_h = open(ons_h_path, encoding='utf-8', errors='replace').read()
 if 'luminaGetOutputSize' not in ons_h:
-    target = 'void quit();'
-    inject = '''void quit();
+    target = 'void setFullscreenMode(int mode=0);'
+    inject = '''void setFullscreenMode(int mode=0);
     bool lumina_did_quit = false;
+    void luminaQuit();
     void luminaGetOutputSize(int *outW, int *outH);'''
-    assert target in ons_h, "void quit(); not found in ONScripter.h"
+    assert target in ons_h, "void setFullscreenMode(int mode=0); not found in ONScripter.h"
     ons_h = ons_h.replace(target, inject, 1)
     open(ons_h_path, 'w', encoding='utf-8').write(ons_h)
-    print("Patched ONScripter.h with Lumina helper declarations.")
+    print("Patched ONScripter.h with public Lumina helper declarations.")
 
 ons_cpp_path = os.path.join(src_dir, 'ONScripter.cpp')
 ons_cpp = open(ons_cpp_path, encoding='utf-8', errors='replace').read()
@@ -280,6 +281,10 @@ if 'luminaGetOutputSize' not in ons_cpp:
     if old_quit in ons_cpp:
         ons_cpp = ons_cpp.replace(old_quit, new_quit, 1)
     ons_cpp += '''
+
+void ONScripter::luminaQuit() {
+    quit();
+}
 
 void ONScripter::luminaGetOutputSize(int *outW, int *outH) {
     if (outW) *outW = device_width > 0 ? device_width : screen_device_width;
