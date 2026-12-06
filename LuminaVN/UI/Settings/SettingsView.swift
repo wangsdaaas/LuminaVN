@@ -142,7 +142,7 @@ struct SettingsView: View {
     }
 
     private static var appVersionLabel: String {
-        let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.0.2"
+        let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.0.3"
         let bld = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "6"
         return "v\(ver) (Build \(bld))"
     }

@@ -27,6 +27,7 @@ Coding2UTF16 *coding2utf16 = NULL;
 std::string g_stdoutpath = "";
 std::string g_stderrpath = "";
 std::string g_lumina_last_error = "";
+std::string g_lumina_last_audio_error = "";
 
 // Video playback hook referenced by ONScripter_sound.cpp on iOS
 extern "C" void playVideoIOS(const char *filename, bool click_flag, bool loop_flag) {
@@ -181,6 +182,7 @@ static LuminaOnsRunner *gActiveRunner = nil;
     chdir([self.gameRoot fileSystemRepresentation]);
 
     g_lumina_last_error.clear();
+    g_lumina_last_audio_error.clear();
 
     SDL_SetMainReady();
     // Configure AVAudioSession for exclusive Playback BEFORE SDL2 opens CoreAudio
@@ -438,7 +440,10 @@ static LuminaOnsRunner *gActiveRunner = nil;
         buf[0] = '\0';
         active->luminaGetDiagnostics(buf, (int)sizeof(buf));
         if (buf[0] != '\0') {
-            [out appendFormat:@"%s\n", buf];
+            NSString *diagStr = [NSString stringWithUTF8String:buf];
+            if (diagStr) {
+                [out appendFormat:@"%@\n", diagStr];
+            }
         }
     }
 

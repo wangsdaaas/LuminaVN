@@ -88,7 +88,9 @@ if 'activeScene' not in txt:
     print("Patched SDL_uikitwindow.m for UIWindowScene.")
 PYEOF
 
-# Patch SDL_coreaudio.m so explicit AVAudioSessionCategoryPlayback does not force DuckOthers
+# Patch SDL_coreaudio.m:
+# 1) Explicit AVAudioSessionCategoryPlayback must not force DuckOthers
+# 2) Use at least 4 AudioQueue buffers (~170ms cushion) instead of 2 to prevent underrun pops
 python3 - "${WORK_DIR}/src/SDL/src/audio/coreaudio/SDL_coreaudio.m" <<'PYEOF'
 import sys
 p = sys.argv[1]
@@ -104,8 +106,165 @@ new_duck = '''        if ((category == AVAudioSessionCategoryPlayback && (option
 if 'options & AVAudioSessionCategoryOptionMixWithOthers' not in txt:
     assert old_duck in txt, f"DuckOthers block not found in {p}"
     txt = txt.replace(old_duck, new_duck, 1)
+
+old_nbuf = '    int i, numAudioBuffers = 2;'
+new_nbuf = '    int i, numAudioBuffers = 4;'
+if new_nbuf not in txt:
+    assert old_nbuf in txt, f"numAudioBuffers marker not found in {p}"
+    txt = txt.replace(old_nbuf, new_nbuf, 1)
+
+open(p, 'w', encoding='utf-8').write(txt)
+print("Patched SDL_coreaudio.m (exclusive playback + 4 AudioQueue buffers).")
+PYEOF
+
+# Patch SDL_audiocvt.c so SDL_ResampleAudioStream preserves exact 64-bit fractional phase across chunks
+# (Fixes 44100Hz->48000Hz OGG/MP3 streaming BGM crackle/static at Vorbis packet boundaries on iOS CoreAudio)
+python3 - "${WORK_DIR}/src/SDL/src/audio/SDL_audiocvt.c" <<'PYEOF'
+import sys
+p = sys.argv[1]
+txt = open(p, encoding='utf-8').read().replace('\r\n', '\n')
+
+if 'SDL_ResampleAudioWithPhase' not in txt:
+    old_fn = '''static int SDL_ResampleAudioStream(SDL_AudioStream *stream, const void *_inbuf, const int inbuflen, void *_outbuf, const int outbuflen)
+{
+    const Uint8 *inbufend = ((const Uint8 *)_inbuf) + inbuflen;
+    const float *inbuf = (const float *)_inbuf;
+    float *outbuf = (float *)_outbuf;
+    const int chans = (int)stream->pre_resample_channels;
+    const int inrate = stream->src_rate;
+    const int outrate = stream->dst_rate;
+    const int paddingsamples = stream->resampler_padding_samples;
+    const int paddingbytes = paddingsamples * sizeof(float);
+    float *lpadding = (float *)stream->resampler_state;
+    const float *rpadding = (const float *)inbufend; /* we set this up so there are valid padding samples at the end of the input buffer. */
+    const int cpy = SDL_min(inbuflen, paddingbytes);
+    int retval;
+
+    SDL_assert(inbuf != ((const float *)outbuf)); /* SDL_AudioStreamPut() shouldn't allow in-place resamples. */
+
+    retval = SDL_ResampleAudio(chans, inrate, outrate, lpadding, rpadding, inbuf, inbuflen, outbuf, outbuflen);
+
+    /* update our left padding with end of current input, for next run. */
+    SDL_memcpy((lpadding + paddingsamples) - (cpy / sizeof(float)), inbufend - cpy, cpy);
+    return retval;
+}
+
+static void SDL_ResetAudioStreamResampler(SDL_AudioStream *stream)
+{
+    /* set all the padding to silence. */
+    const int len = stream->resampler_padding_samples;
+    SDL_memset(stream->resampler_state, '\\0', len * sizeof(float));
+}'''
+
+    new_fn = '''static int SDL_ResampleAudioWithPhase(const int chans, const int inrate, const int outrate,
+                                      const float *lpadding, const float *rpadding,
+                                      const float *inbuf, const int inbuflen,
+                                      float *outbuf, const int outbuflen,
+                                      Sint64 *phase_io)
+{
+    const int paddinglen = ResamplerPadding(inrate, outrate);
+    const int framelen = chans * (int)sizeof(float);
+    const int inframes = inbuflen / framelen;
+    const Sint64 total_num = (Sint64)inframes * (Sint64)outrate;
+    Sint64 phase = phase_io ? *phase_io : 0;
+    int wantedoutframes = 0;
+    if (phase < total_num) {
+        wantedoutframes = (int)((total_num - phase + inrate - 1) / inrate);
+    }
+    const int maxoutframes = outbuflen / framelen;
+    const int outframes = SDL_min(wantedoutframes, maxoutframes);
+    float *dst = outbuf;
+    int i, j, chan;
+
+    for (i = 0; i < outframes; i++) {
+        const Sint64 num = phase + (Sint64)i * (Sint64)inrate;
+        const int srcindex = (int)(num / outrate);
+        const int srcfraction = (int)(num % outrate);
+        const float interpolation1 = ((float)srcfraction) / ((float)outrate);
+        const int filterindex1 = ((Sint32)srcfraction) * RESAMPLER_SAMPLES_PER_ZERO_CROSSING / outrate;
+        const float interpolation2 = 1.0f - interpolation1;
+        const int filterindex2 = ((Sint32)(outrate - srcfraction)) * RESAMPLER_SAMPLES_PER_ZERO_CROSSING / outrate;
+
+        for (chan = 0; chan < chans; chan++) {
+            float outsample = 0.0f;
+
+            for (j = 0; (filterindex1 + (j * RESAMPLER_SAMPLES_PER_ZERO_CROSSING)) < RESAMPLER_FILTER_SIZE; j++) {
+                const int filt_ind = filterindex1 + j * RESAMPLER_SAMPLES_PER_ZERO_CROSSING;
+                const int srcframe = srcindex - j;
+                const float insample = (srcframe < 0) ? lpadding[((paddinglen + srcframe) * chans) + chan] : inbuf[(srcframe * chans) + chan];
+                outsample += (float)(insample * (ResamplerFilter[filt_ind] + (interpolation1 * ResamplerFilterDifference[filt_ind])));
+            }
+
+            for (j = 0; (filterindex2 + (j * RESAMPLER_SAMPLES_PER_ZERO_CROSSING)) < RESAMPLER_FILTER_SIZE; j++) {
+                const int filt_ind = filterindex2 + j * RESAMPLER_SAMPLES_PER_ZERO_CROSSING;
+                const int srcframe = srcindex + 1 + j;
+                const float insample = (srcframe >= inframes) ? rpadding[((srcframe - inframes) * chans) + chan] : inbuf[(srcframe * chans) + chan];
+                outsample += (float)(insample * (ResamplerFilter[filt_ind] + (interpolation2 * ResamplerFilterDifference[filt_ind])));
+            }
+
+            *(dst++) = outsample;
+        }
+    }
+
+    if (phase_io) {
+        Sint64 next_phase = phase + (Sint64)outframes * (Sint64)inrate - total_num;
+        *phase_io = next_phase < 0 ? 0 : next_phase;
+    }
+
+    return outframes * chans * (int)sizeof(float);
+}
+
+static int SDL_ResampleAudioStream(SDL_AudioStream *stream, const void *_inbuf, const int inbuflen, void *_outbuf, const int outbuflen)
+{
+    const Uint8 *inbufend = ((const Uint8 *)_inbuf) + inbuflen;
+    const float *inbuf = (const float *)_inbuf;
+    float *outbuf = (float *)_outbuf;
+    const int chans = (int)stream->pre_resample_channels;
+    const int inrate = stream->src_rate;
+    const int outrate = stream->dst_rate;
+    const int paddingsamples = stream->resampler_padding_samples;
+    const int paddingbytes = paddingsamples * (int)sizeof(float);
+    const size_t pad_aligned = ((size_t)paddingbytes + 7) & ~(size_t)7;
+    float *lpadding = (float *)stream->resampler_state;
+    Sint64 *phase_ptr = (Sint64 *)((Uint8 *)stream->resampler_state + pad_aligned);
+    const float *rpadding = (const float *)inbufend;
+    const int cpy = SDL_min(inbuflen, paddingbytes);
+    int retval;
+
+    SDL_assert(inbuf != ((const float *)outbuf));
+
+    retval = SDL_ResampleAudioWithPhase(chans, inrate, outrate, lpadding, rpadding, inbuf, inbuflen, outbuf, outbuflen, phase_ptr);
+
+    if (cpy >= paddingbytes) {
+        SDL_memcpy(lpadding, inbufend - paddingbytes, paddingbytes);
+    } else if (cpy > 0) {
+        SDL_memmove(lpadding, ((Uint8 *)lpadding) + cpy, paddingbytes - cpy);
+        SDL_memcpy(((Uint8 *)lpadding) + (paddingbytes - cpy), inbufend - cpy, cpy);
+    }
+    return retval;
+}
+
+static void SDL_ResetAudioStreamResampler(SDL_AudioStream *stream)
+{
+    const size_t pad_aligned = ((size_t)stream->resampler_padding_samples * sizeof(float) + 7) & ~(size_t)7;
+    SDL_memset(stream->resampler_state, '\\0', pad_aligned + sizeof(Sint64));
+}'''
+
+    assert old_fn in txt, f"SDL_ResampleAudioStream block not found in {p}"
+    txt = txt.replace(old_fn, new_fn, 1)
+
+    old_alloc = 'retval->resampler_state = SDL_calloc(retval->resampler_padding_samples, sizeof(float));'
+    new_alloc = 'retval->resampler_state = SDL_calloc(1, (((size_t)retval->resampler_padding_samples * sizeof(float) + 7) & ~(size_t)7) + sizeof(Sint64));'
+    assert old_alloc in txt, f"resampler_state alloc not found in {p}"
+    txt = txt.replace(old_alloc, new_alloc, 1)
+
+    old_rlen = 'resamplebuflen = ((int)SDL_ceil(frames * stream->rate_incr)) * framesize;'
+    new_rlen = 'resamplebuflen = ((int)SDL_ceil(frames * stream->rate_incr) + 2) * framesize;'
+    assert old_rlen in txt, f"resamplebuflen marker not found in {p}"
+    txt = txt.replace(old_rlen, new_rlen, 1)
+
     open(p, 'w', encoding='utf-8').write(txt)
-    print("Patched SDL_coreaudio.m for clean exclusive AVAudioSessionCategoryPlayback.")
+    print("Patched SDL_audiocvt.c with phase-continuous SDL_ResampleAudioWithPhase.")
 PYEOF
 
 echo "==> Building SDL2..."
@@ -160,6 +319,66 @@ find "${WORK_DIR}/build/sdl2_ttf" -name "libfreetype*.a" -exec cp -f {} "${OUT_L
 # 4. SDL2_mixer (full vendored libogg + libvorbis/vorbisfile + libopus/opusfile + minimp3 + dr_flac + WAV)
 clone_if_needed "https://github.com/libsdl-org/SDL_mixer.git" "release-2.8.1" "${WORK_DIR}/src/SDL_mixer"
 git -C "${WORK_DIR}/src/SDL_mixer" submodule update --init --depth 1 external/ogg external/vorbis external/opus external/opusfile
+
+# Patch SDL_mixer:
+# 1) Don't hold Mix_LockAudio() across full voice/SE decode in Mix_LoadMusic_RW for reentrant per-instance codecs
+#    (prevents CoreAudio outputCallback starvation/pops whenever a character voice .ogg is loaded during BGM!)
+# 2) Handle transient OV_HOLE gracefully in music_ogg.c without dropping an audio frame to silence
+python3 - "${WORK_DIR}/src/SDL_mixer/src/mixer.c" "${WORK_DIR}/src/SDL_mixer/src/codecs/music_ogg.c" <<'PYEOF'
+import sys
+mixer_p, ogg_p = sys.argv[1], sys.argv[2]
+
+mtxt = open(mixer_p, encoding='utf-8').read().replace('\r\n', '\n')
+if 'lumina_needs_lock' not in mtxt:
+    old_lock = '''    Mix_LockAudio();
+
+    if (interface->Play) {'''
+    new_lock = '''    SDL_bool lumina_needs_lock = (interface->api != MIX_MUSIC_OGG &&
+                                  interface->api != MIX_MUSIC_OPUS &&
+                                  interface->api != MIX_MUSIC_MINIMP3 &&
+                                  interface->api != MIX_MUSIC_DRFLAC &&
+                                  interface->api != MIX_MUSIC_WAVE);
+    if (lumina_needs_lock) {
+        Mix_LockAudio();
+    }
+
+    if (interface->Play) {'''
+    assert old_lock in mtxt, f"Mix_LockAudio marker not found in {mixer_p}"
+    mtxt = mtxt.replace(old_lock, new_lock, 1)
+
+    old_unlock = '''    if (music) {
+        interface->Delete(music);
+    }
+
+    Mix_UnlockAudio();'''
+    new_unlock = '''    if (music) {
+        interface->Delete(music);
+    }
+
+    if (lumina_needs_lock) {
+        Mix_UnlockAudio();
+    }'''
+    assert old_unlock in mtxt, f"Mix_UnlockAudio marker not found in {mixer_p}"
+    mtxt = mtxt.replace(old_unlock, new_unlock, 1)
+    open(mixer_p, 'w', encoding='utf-8').write(mtxt)
+    print("Patched SDL_mixer mixer.c for non-blocking per-instance voice/SE decoding.")
+
+otxt = open(ogg_p, encoding='utf-8').read().replace('\r\n', '\n')
+if 'amount == OV_HOLE' not in otxt:
+    old_ov = '''    if (amount < 0) {
+        return set_ov_error("ov_read", amount);
+    }'''
+    new_ov = '''    if (amount == OV_HOLE) {
+        return 0;
+    }
+    if (amount < 0) {
+        return set_ov_error("ov_read", amount);
+    }'''
+    assert old_ov in otxt, f"ov_read error block not found in {ogg_p}"
+    otxt = otxt.replace(old_ov, new_ov, 1)
+    open(ogg_p, 'w', encoding='utf-8').write(otxt)
+    print("Patched SDL_mixer music_ogg.c to recover cleanly from OV_HOLE.")
+PYEOF
 
 echo "==> Building SDL2_mixer (libvorbis + libopus + minimp3 + dr_flac + WAV)..."
 cmake -S "${WORK_DIR}/src/SDL_mixer" -B "${WORK_DIR}/build/sdl2_mixer" \
@@ -265,7 +484,7 @@ utils_h_path = os.path.join(src_dir, 'Utils.h')
 utils_h = open(utils_h_path, encoding='utf-8', errors='replace').read()
 if 'g_lumina_last_error' not in utils_h:
     old_ext = 'extern std::string g_stderrpath;'
-    new_ext = 'extern std::string g_stderrpath;\nextern std::string g_lumina_last_error;'
+    new_ext = 'extern std::string g_stderrpath;\nextern std::string g_lumina_last_error;\nextern std::string g_lumina_last_audio_error;'
     assert old_ext in utils_h, "g_stderrpath not found in Utils.h"
     utils_h = utils_h.replace(old_ext, new_ext, 1)
 
@@ -475,14 +694,29 @@ if avi_idx != -1:
     snd = head + tail
     print("Patched ONScripter_sound.cpp playAVI iOS loop_flag typo.")
 
-old_mus_block = '''        Mix_VolumeMusic( music_volume );
+old_mus_block = '''        music_info = Mix_LoadMUS_RW( SDL_RWFromMem( buffer, length ), 0);
+#else
+        music_info = Mix_LoadMUS_RW(SDL_RWFromMem(buffer, length));
+#endif
+        if (music_info == NULL) {
+            utils::printError("can't load music \\"%s\\": %s\\n", filename, Mix_GetError());
+        }
+        Mix_VolumeMusic( music_volume );
         if ( music_info && Mix_PlayMusic( music_info, (music_play_loop_flag&&music_loopback_offset==0.0)?-1:0 ) == 0 ){
             music_buffer = buffer;
             music_buffer_length = length;
             return SOUND_MUSIC;
         }
         Mix_HookMusicFinished(musicFinishCallback);'''
-new_mus_block = '''        Mix_VolumeMusic( music_volume * MIX_MAX_VOLUME / 100 );
+new_mus_block = '''        music_info = Mix_LoadMUS_RW( SDL_RWFromMem( buffer, length ), 1);
+#else
+        music_info = Mix_LoadMUS_RW(SDL_RWFromMem(buffer, length));
+#endif
+        if (music_info == NULL) {
+            g_lumina_last_audio_error = Mix_GetError();
+            utils::printError("can't load music [%s]: %s\\n", filename, Mix_GetError());
+        }
+        Mix_VolumeMusic( music_volume * 104 / 100 );
         Mix_HookMusicFinished(musicFinishCallback);
         if ( music_info && Mix_PlayMusic( music_info, (music_play_loop_flag&&music_loopback_offset==0.0)?-1:0 ) == 0 ){
             music_buffer = buffer;
@@ -490,12 +724,78 @@ new_mus_block = '''        Mix_VolumeMusic( music_volume * MIX_MAX_VOLUME / 100 
             return SOUND_MUSIC;
         }
         if (music_info) {
+            g_lumina_last_audio_error = Mix_GetError();
             utils::printError("Mix_PlayMusic failed [%s]: %s\\n", filename, Mix_GetError());
         }'''
-if old_mus_block in snd:
+if 'g_lumina_last_audio_error' not in snd:
+    assert old_mus_block in snd, "music_info block not found in ONScripter_sound.cpp"
     snd = snd.replace(old_mus_block, new_mus_block, 1)
-    print("Patched ONScripter_sound.cpp Mix_VolumeMusic & Mix_HookMusicFinished.")
+    print("Patched ONScripter_sound.cpp Mix_LoadMUS_RW(freesrc=1), Mix_VolumeMusic headroom & audio error tracking.")
 open(snd_path, 'w', encoding='utf-8').write(snd)
+
+# 1b2. Fix Metal swapchain stale-frame readback bug in ofscopyCommand() & bltCommand() (fixes Ever17 double-layer ghosting!)
+cmd_path = os.path.join(src_dir, 'ONScripter_command.cpp')
+cmd = open(cmd_path, encoding='utf-8', errors='replace').read().replace('\r\n', '\n')
+if 'lumina_metal_ofscopy' not in cmd:
+    old_ofscpy = '''int ONScripter::ofscopyCommand()
+{
+    SDL_Surface *tmp_surface = AnimationInfo::alloc32bitSurface(render_view_rect.w, render_view_rect.h, texture_format);
+    SDL_LockSurface(tmp_surface);
+    SDL_RenderReadPixels(renderer, &render_view_rect, tmp_surface->format->format, tmp_surface->pixels, tmp_surface->pitch);
+    SDL_UnlockSurface(tmp_surface);
+    resizeSurface( tmp_surface, accumulation_surface );
+    SDL_FreeSurface(tmp_surface);
+
+    return RET_CONTINUE;
+}'''
+    new_ofscpy = '''int ONScripter::ofscopyCommand()
+{
+#if defined(IOS)
+    /* lumina_metal_ofscopy: On iOS Metal (CAMetalLayer), calling SDL_RenderReadPixels()
+       after SDL_RenderPresent() acquires a recycled swapchain drawable from 1-2 frames ago
+       (MTLLoadActionDontCare), baking stale dialogue boxes/text into bgcopy!
+       Because flushDirect() and bltCommand() maintain accumulation_surface at native resolution,
+       accumulation_surface is already the exact, up-to-date offscreen screen copy. */
+    return RET_CONTINUE;
+#else
+    SDL_Surface *tmp_surface = AnimationInfo::alloc32bitSurface(render_view_rect.w, render_view_rect.h, texture_format);
+    SDL_LockSurface(tmp_surface);
+    SDL_RenderReadPixels(renderer, &render_view_rect, tmp_surface->format->format, tmp_surface->pixels, tmp_surface->pitch);
+    SDL_UnlockSurface(tmp_surface);
+    resizeSurface( tmp_surface, accumulation_surface );
+    SDL_FreeSurface(tmp_surface);
+
+    return RET_CONTINUE;
+#endif
+}'''
+    assert old_ofscpy in cmd, "ofscopyCommand block not found in ONScripter_command.cpp"
+    cmd = cmd.replace(old_ofscpy, new_ofscpy, 1)
+
+    old_blt = '''        SDL_Rect src_rect = {sx,sy,sw,sh};
+        SDL_Rect dst_rect = {dx,dy,dw,dh};
+
+        if (blt_texture == NULL) {'''
+    new_blt = '''        SDL_Rect src_rect = {sx,sy,sw,sh};
+        SDL_Rect dst_rect = {dx,dy,dw,dh};
+
+#if defined(IOS)
+        SDL_SetSurfaceBlendMode(btndef_info.image_surface, SDL_BLENDMODE_NONE);
+        if (sw == dw && sh == dh) {
+            SDL_BlitSurface(btndef_info.image_surface, &src_rect, accumulation_surface, &dst_rect);
+        } else {
+            SDL_BlitScaled(btndef_info.image_surface, &src_rect, accumulation_surface, &dst_rect);
+        }
+        flushDirect(dst_rect, REFRESH_NONE_MODE);
+        dirty_rect.clear();
+        return RET_CONTINUE;
+#endif
+
+        if (blt_texture == NULL) {'''
+    assert old_blt in cmd, "bltCommand block not found in ONScripter_command.cpp"
+    cmd = cmd.replace(old_blt, new_blt, 1)
+
+    open(cmd_path, 'w', encoding='utf-8').write(cmd)
+    print("Patched ONScripter_command.cpp ofscopyCommand & bltCommand for iOS Metal consistency.")
 
 # 1c. Fix rendering layering/alpha bugs in ONScripter_image.cpp and AnimationInfo.cpp
 img_path = os.path.join(src_dir, 'ONScripter_image.cpp')
@@ -509,6 +809,12 @@ if 'SDL_SetSurfaceBlendMode(ret, SDL_BLENDMODE_NONE)' not in img:
     assert old_load_ret in img, "loadImage return marker not found in ONScripter_image.cpp"
     img = img.replace(old_load_ret, new_load_ret, 1)
     print("Patched ONScripter_image.cpp loadImage blend mode.")
+
+old_mask_blend = '    *dst_buffer = mask_rb | mask_g;\\'
+new_mask_blend = '    *dst_buffer = mask_rb | mask_g | 0xff000000;\\'
+if old_mask_blend in img:
+    img = img.replace(old_mask_blend, new_mask_blend, 1)
+    print("Patched ONScripter_image.cpp BLEND_PIXEL_MASK opaque alpha.")
 
 old_ab_const = '        *dst_buffer = mask_rb | mask_g;'
 new_ab_const = '        *dst_buffer = mask_rb | mask_g | 0xff000000;'
@@ -559,17 +865,26 @@ if 'luminaGetDiagnostics' not in ons_h:
 
 ons_cpp_path = os.path.join(src_dir, 'ONScripter.cpp')
 ons_cpp = open(ons_cpp_path, encoding='utf-8', errors='replace').read().replace('\r\n', '\n')
-if 'Mix_Init(' not in ons_cpp:
+if 'Mix_OpenAudioDevice(' not in ons_cpp:
     old_open_audio = '''void ONScripter::openAudio(int freq)
 {
-    Mix_CloseAudio();'''
+    Mix_CloseAudio();
+
+    if ( Mix_OpenAudio( (freq<0)?44100:freq, MIX_DEFAULT_FORMAT, MIX_DEFAULT_CHANNELS, DEFAULT_AUDIOBUF ) < 0 ){'''
     new_open_audio = '''void ONScripter::openAudio(int freq)
 {
     Mix_CloseAudio();
-    Mix_Init(MIX_INIT_OGG | MIX_INIT_MP3 | MIX_INIT_OPUS | MIX_INIT_FLAC);'''
+    Mix_Init(MIX_INIT_OGG | MIX_INIT_MP3 | MIX_INIT_OPUS | MIX_INIT_FLAC);
+
+    if ( Mix_OpenAudioDevice( (freq<0)?48000:freq, AUDIO_F32SYS, MIX_DEFAULT_CHANNELS, 2048, NULL, SDL_AUDIO_ALLOW_FREQUENCY_CHANGE ) < 0 ){'''
     assert old_open_audio in ons_cpp, "openAudio marker not found in ONScripter.cpp"
     ons_cpp = ons_cpp.replace(old_open_audio, new_open_audio, 1)
-    print("Patched ONScripter.cpp openAudio to call Mix_Init for OGG/MP3/OPUS/FLAC.")
+
+    old_chan_fin = '        Mix_ChannelFinished( waveCallback );'
+    new_chan_fin = '        Mix_ChannelFinished( waveCallback );\n        Mix_MasterVolume(108);'
+    assert old_chan_fin in ons_cpp, "Mix_ChannelFinished marker not found in ONScripter.cpp"
+    ons_cpp = ons_cpp.replace(old_chan_fin, new_chan_fin, 1)
+    print("Patched ONScripter.cpp openAudio for native CoreAudio 48kHz F32SYS + codecs + headroom.")
 
 old_shadow_loop = '''            for ( int j=rect.x ; j<rect.x + rect.w ; j++, buf++ ){
                 *buf = (((*buf & fmt->Rmask) >> fmt->Rshift) * color[0] >> 8) << fmt->Rshift |
@@ -662,20 +977,28 @@ void ONScripter::luminaGetDiagnostics(char *outBuf, int bufSize) {
             strcat(decs, name);
         }
     }
+    int visSprites = 0;
+    for (int i = 0; i < MAX_SPRITE_NUM; ++i) {
+        if (sprite_info[i].image_surface && sprite_info[i].visible) visSprites++;
+    }
+    const char *fmtName = SDL_AUDIO_ISFLOAT(fmt) ? "F32" : "S16";
     snprintf(outBuf, (size_t)bufSize,
         "画布: %dx%d -> 输出 %dx%d (视图 %d,%d %dx%d)\\n"
-        "音频设备: %s (driver=%s, opened=%d, %dHz %dch)\\n"
+        "渲染状态: BG=%s | 精灵=%d | windowback=%d | eraseWin=%d | 透明框=%d\\n"
+        "音频设备: %s (driver=%s, opened=%d, %dHz %s %dch)\\n"
         "音量: BGM=%d SE=%d Voice=%d | MixPlayingMusic=%d\\n"
         "当前BGM: %s\\n"
         "音乐解码器: %s\\n"
-        "最近Mix错误: %s",
+        "最近音频错误: %s",
         screen_width, screen_height, device_width, device_height,
         render_view_rect.x, render_view_rect.y, render_view_rect.w, render_view_rect.h,
-        audio_open_flag ? "已开启" : "未开启", drv ? drv : "none", opened, freq, channels,
+        bg_info.file_name ? bg_info.file_name : "(无)", visSprites,
+        windowback_flag ? 1 : 0, erase_text_window_mode, sentence_font.is_transparent ? 1 : 0,
+        audio_open_flag ? "已开启" : "未开启", drv ? drv : "none", opened, freq, fmtName, channels,
         music_volume, se_volume, voice_volume, Mix_PlayingMusic(),
         music_file_name ? music_file_name : "(无)",
         decs[0] ? decs : "(无)",
-        Mix_GetError()[0] ? Mix_GetError() : "(无)");
+        g_lumina_last_audio_error.empty() ? "(无)" : g_lumina_last_audio_error.c_str());
 }
 '''
     open(ons_cpp_path, 'w', encoding='utf-8').write(ons_cpp)
