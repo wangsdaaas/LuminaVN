@@ -35,6 +35,9 @@ final class ONScripterRuntime: VNRuntimeEngine {
     private var btndefPath: String = ""
 
     private var pendingButtonTargetVar: Int?
+    private var pendingBexecStrVar: Int?
+    private var pendingBexecNumVar: Int?
+    private var isBexecMode: Bool = false
     private var isSelectGosubMode: Bool = false
     private var pendingSelectResultVar: Int?
     private var cselOptions: [VNChoiceOption] = []
@@ -47,6 +50,8 @@ final class ONScripterRuntime: VNRuntimeEngine {
     // Diagnostics tracking
     private var missingAssets: [String] = []
     private var unhandledCommands: Set<String> = []
+    private var recentTrace: [String] = []
+    private var lastClickedButtonID: Int?
     private var hasLuaScript: Bool = false
 
     private struct DialogueSegment {
@@ -125,7 +130,23 @@ final class ONScripterRuntime: VNRuntimeEngine {
     }
 
     func advance() {
-        if state.isEnded || state.isWaitingForChoice || state.isWaitingForButton {
+        if state.isEnded || state.isWaitingForChoice {
+            return
+        }
+        // In bexec mode, tapping empty canvas returns "LCLICK" / -1
+        if state.isWaitingForButton && isBexecMode {
+            state.isWaitingForButton = false
+            isBexecMode = false
+            if let sIdx = pendingBexecStrVar { strVars[sIdx] = "LCLICK" }
+            if let nIdx = pendingBexecNumVar { numVars[nIdx] = -1 }
+            pendingBexecStrVar = nil
+            pendingBexecNumVar = nil
+            recordTrace("bexec -> LCLICK")
+            runLoop()
+            emitState()
+            return
+        }
+        if state.isWaitingForButton {
             return
         }
         if state.isWaitingForClick {
@@ -166,9 +187,18 @@ final class ONScripterRuntime: VNRuntimeEngine {
     func triggerButton(id: Int, targetLabel: String?, targetStorage: String?) {
         guard state.isWaitingForButton else { return }
         state.isWaitingForButton = false
-        if let varIdx = pendingButtonTargetVar {
+        lastClickedButtonID = id
+        if isBexecMode {
+            isBexecMode = false
+            if let sIdx = pendingBexecStrVar { strVars[sIdx] = "S\(id)" }
+            if let nIdx = pendingBexecNumVar { numVars[nIdx] = id }
+            pendingBexecStrVar = nil
+            pendingBexecNumVar = nil
+            recordTrace("bexec -> S\(id) (\(id))")
+        } else if let varIdx = pendingButtonTargetVar {
             numVars[varIdx] = id
             pendingButtonTargetVar = nil
+            recordTrace("btnwait -> \(id)")
         }
         runLoop()
         emitState()
@@ -197,7 +227,18 @@ final class ONScripterRuntime: VNRuntimeEngine {
             lines.append("⚠️ 检测到 system.lua：部分依赖 NSLua 扩展的菜单/系统界面可能无法完整渲染")
         }
         lines.append("当前背景：\(state.backgroundPath.isEmpty ? state.backgroundColorHex : state.backgroundPath) (\(state.backgroundImage != nil ? "已加载" : "未加载"))")
-        lines.append("活跃精灵数：\(state.sprites.filter(\.visible).count) / 按钮热区数：\(state.hotspots.count)")
+        let btnSprites = state.sprites.filter { $0.buttonID != nil }.map { "sp#\($0.id)->btn\($0.buttonID ?? 0)" }
+        let waitDesc = state.isWaitingForButton ? (isBexecMode ? "等待 bexec" : "等待 btnwait") : (state.isWaitingForChoice ? "等待选项" : (state.isWaitingForClick ? "等待点击" : "运行中"))
+        lines.append("状态：\(waitDesc) | 活跃精灵：\(state.sprites.filter(\.visible).count) | btn热区：\(state.hotspots.count) | 精灵按钮：\(btnSprites.count)")
+        if let lastBtn = lastClickedButtonID {
+            lines.append("上次点击按钮 ID：\(lastBtn)")
+        }
+        if !recentTrace.isEmpty {
+            lines.append("\n最近执行轨迹：")
+            for t in recentTrace.suffix(12) {
+                lines.append("  \(t)")
+            }
+        }
         if !missingAssets.isEmpty {
             lines.append("\n最近缺失的资源路径：")
             for m in missingAssets.suffix(12) {
@@ -342,6 +383,12 @@ final class ONScripterRuntime: VNRuntimeEngine {
         cselOptions.removeAll()
         missingAssets.removeAll()
         unhandledCommands.removeAll()
+        recentTrace.removeAll()
+        lastClickedButtonID = nil
+        pendingButtonTargetVar = nil
+        pendingBexecStrVar = nil
+        pendingBexecNumVar = nil
+        isBexecMode = false
         clearTextOnNextClick = false
         timerStartDate = Date()
         state = VNSceneState(virtualWidth: script.virtualWidth, virtualHeight: script.virtualHeight)
@@ -560,6 +607,9 @@ final class ONScripterRuntime: VNRuntimeEngine {
     private func executeStatement(_ stmt: String) {
         let trimmed = stmt.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty, trimmed != "~" else { return }
+        if !isRunningDefine {
+            recordTrace("L\(pc): \(String(trimmed.prefix(72)))")
+        }
 
         if trimmed == "\\" {
             state.isWaitingForClick = true
@@ -1134,9 +1184,10 @@ final class ONScripterRuntime: VNRuntimeEngine {
                 btndefPath = ""
             }
 
-        case "btnclear":
+        case "btnclear", "bclear":
             state.hotspots.removeAll()
             for key in numberedSprites.keys { numberedSprites[key]?.buttonID = nil }
+            for key in numberedSprites2.keys { numberedSprites2[key]?.buttonID = nil }
             rebuildSpriteList()
 
         case "btn":
@@ -1171,14 +1222,25 @@ final class ONScripterRuntime: VNRuntimeEngine {
                     sp.buttonID = btnID
                     numberedSprites[spSlot] = sp
                     rebuildSpriteList()
+                } else if var sp2 = numberedSprites2[spSlot] {
+                    sp2.buttonID = btnID
+                    numberedSprites2[spSlot] = sp2
+                    rebuildSpriteList()
                 }
             }
 
         case "btnwait", "btnwait2", "textbtnwait":
             if let first = args.first, let varIdx = resolveVarIndex(first) {
+                isBexecMode = false
                 pendingButtonTargetVar = varIdx
                 state.isWaitingForButton = true
             }
+
+        case "bexec":
+            isBexecMode = true
+            pendingBexecStrVar = args.first.flatMap { resolveVarIndex($0) }
+            pendingBexecNumVar = args.count >= 2 ? resolveVarIndex(args[1]) : nil
+            state.isWaitingForButton = true
 
         case "reset":
             if let startLine = script.labels["start"] {
@@ -1204,12 +1266,17 @@ final class ONScripterRuntime: VNRuntimeEngine {
     // MARK: - Conditionals (`if` / `notif`)
 
     private func executeConditional(_ body: String, negated: Bool) {
-        // Parse chained conditions joined by `&&` or `&`, followed by the `then` statement(s)
         let (condResult, thenClause) = parseAndEvaluateConditions(body)
         let shouldRun = negated ? !condResult : condResult
         if shouldRun && !thenClause.isEmpty {
-            let subStmts = ONScripterParser.splitStatements(thenClause)
-            statementQueue.insert(contentsOf: subStmts, at: 0)
+            var cleaned = thenClause.trimmingCharacters(in: .whitespaces)
+            while cleaned.hasPrefix(":") {
+                cleaned = String(cleaned.dropFirst()).trimmingCharacters(in: .whitespaces)
+            }
+            if !cleaned.isEmpty {
+                let subStmts = ONScripterParser.splitStatements(cleaned)
+                statementQueue.insert(contentsOf: subStmts, at: 0)
+            }
         }
     }
 
@@ -1331,12 +1398,19 @@ final class ONScripterRuntime: VNRuntimeEngine {
                 return (rhs, rest)
             }
         }
-        if let space = text.firstIndex(where: { $0.isWhitespace }) {
-            let rhs = String(text[..<space])
-            let rest = String(text[space...]).trimmingCharacters(in: .whitespaces)
+        if let delim = text.firstIndex(where: { $0.isWhitespace || $0 == ":" || $0 == "&" }) {
+            let rhs = String(text[..<delim])
+            let rest = String(text[delim...]).trimmingCharacters(in: .whitespaces)
             return (rhs, rest)
         }
         return (text, "")
+    }
+
+    private func recordTrace(_ line: String) {
+        recentTrace.append(line)
+        if recentTrace.count > 24 {
+            recentTrace.removeFirst(recentTrace.count - 24)
+        }
     }
 
     private func executeForLoop(_ rest: String) {
@@ -1591,7 +1665,7 @@ final class ONScripterRuntime: VNRuntimeEngine {
         "selectvoice", "lookbackvoice", "windoweffect", "effectblank", "effectcut",
         "effectskip", "defaultfont", "defaultspeed", "textspeed", "underline", "indent",
         "pretextgosub", "textgosub", "loadgosub", "savefileexist", "setcursor", "abssetcursor",
-        "autoclick", "exbtn_d", "btntime", "btntime2", "bexec", "blt", "ofscpy", "flushout",
+        "autoclick", "exbtn_d", "btntime", "btntime2", "bdef", "blt", "ofscpy", "flushout",
         "getscreenshot", "savescreenshot", "bgmvol", "mp3vol", "sevol", "voicevol", "chvol",
         "luasub", "systemcall", "intlimit", "dim", "movl", "mov3", "mov4", "mov5", "mov6",
         "mov7", "mov8", "mov9", "mov10", "waittimer", "bar", "barclear", "prnum", "prnumclear"
@@ -1609,7 +1683,7 @@ final class ONScripterRuntime: VNRuntimeEngine {
         "erasetextwindow", "textoff", "texton", "textclear", "br", "click",
         "bgm", "mp3", "mp3loop", "ogg", "oggloop", "mp3fadeout", "bgmfadeout", "bgmstop", "stop",
         "dwave", "dwaveloop", "dwavestop", "wave", "waveloop", "wavestop",
-        "select", "selgosub", "selnum", "csel", "btndef", "btnclear", "btn", "spbtn", "exbtn",
-        "btnwait", "btnwait2", "textbtnwait", "reset", "end"
+        "select", "selgosub", "selnum", "csel", "btndef", "btnclear", "bclear", "btn", "spbtn", "exbtn",
+        "btnwait", "btnwait2", "textbtnwait", "bexec", "reset", "end"
     ])
 }

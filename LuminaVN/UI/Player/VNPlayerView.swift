@@ -392,26 +392,20 @@ private struct NativeVNPlayerView: View {
             ZStack {
                 Color.black.ignoresSafeArea()
 
-                // Visual novel stage canvas
+                // Visual novel stage canvas (tap handling lives inside canvas BELOW interactive buttons)
                 stageCanvas(containerSize: geo.size)
                     .offset(x: vm.shakeOffset)
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        vm.handleTap(settings: store.settings)
-                    }
-
-                // Choice overlay
-                if vm.sceneState.isWaitingForChoice && !vm.sceneState.choices.isEmpty {
-                    choicesOverlay
-                }
 
                 // Dialogue box + control bar
                 if !vm.isUIHidden {
                     VStack(spacing: 0) {
                         topHeaderBar
-                        Spacer()
+                        Spacer(minLength: 0)
                         if vm.sceneState.isDialogueVisible && (!vm.sceneState.fullDialogueText.isEmpty || !vm.sceneState.speakerName.isEmpty) {
                             dialogueBox(width: geo.size.width)
+                                .onTapGesture {
+                                    vm.handleTap(settings: store.settings)
+                                }
                         }
                         if store.settings.showControlBar {
                             VirtualControlBar(
@@ -433,6 +427,11 @@ private struct NativeVNPlayerView: View {
                         }
                     }
                     .padding(.horizontal, max(12, geo.safeAreaInsets.leading))
+                }
+
+                // Choice overlay always sits above dialogue & canvas
+                if vm.sceneState.isWaitingForChoice && !vm.sceneState.choices.isEmpty {
+                    choicesOverlay
                 }
 
                 // Status / End banner
@@ -539,8 +538,11 @@ private struct NativeVNPlayerView: View {
         let scaleX = fittedWidth / max(1, vm.sceneState.virtualWidth)
         let scaleY = fittedHeight / max(1, vm.sceneState.virtualHeight)
 
-        return ZStack {
+        return ZStack(alignment: .topLeading) {
+            // 1. Background color + image (non-interactive)
             Color(hex: vm.sceneState.backgroundColorHex)
+                .frame(width: fittedWidth, height: fittedHeight)
+                .allowsHitTesting(false)
 
             if let bg = vm.sceneState.backgroundImage {
                 Image(uiImage: bg)
@@ -550,16 +552,48 @@ private struct NativeVNPlayerView: View {
                     .clipped()
                     .id(vm.sceneState.backgroundPath)
                     .transition(.opacity)
+                    .allowsHitTesting(false)
             }
 
+            // 2. Non-button passive sprites (never swallow button touches!)
             ForEach(vm.sceneState.sprites) { sprite in
-                if sprite.visible, let img = sprite.image {
-                    spriteView(sprite: sprite, image: img, canvasSize: CGSize(width: fittedWidth, height: fittedHeight), scaleX: scaleX, scaleY: scaleY)
+                if sprite.visible && sprite.buttonID == nil, let img = sprite.image {
+                    passiveSpriteView(
+                        sprite: sprite,
+                        image: img,
+                        canvasSize: CGSize(width: fittedWidth, height: fittedHeight),
+                        scaleX: scaleX,
+                        scaleY: scaleY
+                    )
+                    .allowsHitTesting(false)
                 }
             }
 
+            // 3. Base tap catcher for advancing dialogue / LCLICK (BELOW all interactive buttons!)
+            Color.clear
+                .frame(width: fittedWidth, height: fittedHeight)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    vm.handleTap(settings: store.settings)
+                }
+
+            // 4. Interactive sprite buttons (spbtn / exbtn) using exact frame + .offset (NOT .position!)
+            ForEach(vm.sceneState.sprites) { sprite in
+                if sprite.visible && sprite.buttonID != nil, let img = sprite.image {
+                    interactiveSpriteButton(
+                        sprite: sprite,
+                        image: img,
+                        scaleX: scaleX,
+                        scaleY: scaleY
+                    )
+                }
+            }
+
+            // 5. Explicit btn / [button] hotspots using exact frame + .offset (NOT .position!)
             if vm.sceneState.isWaitingForButton {
                 ForEach(vm.sceneState.hotspots) { btn in
+                    let w = max(24, btn.rect.width * scaleX)
+                    let h = max(24, btn.rect.height * scaleY)
                     Button {
                         vm.triggerHotspot(btn)
                     } label: {
@@ -567,24 +601,22 @@ private struct NativeVNPlayerView: View {
                             Image(uiImage: btnImg)
                                 .resizable()
                                 .aspectRatio(contentMode: .fill)
-                                .frame(width: btn.rect.width * scaleX, height: btn.rect.height * scaleY)
+                                .frame(width: w, height: h)
                                 .clipped()
                         } else {
                             RoundedRectangle(cornerRadius: 8)
                                 .stroke(LuminaTheme.accent.opacity(0.65), lineWidth: 1.5)
                                 .background(LuminaTheme.accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
-                                .frame(width: btn.rect.width * scaleX, height: btn.rect.height * scaleY)
+                                .frame(width: w, height: h)
                         }
                     }
                     .buttonStyle(.plain)
-                    .position(
-                        x: (btn.rect.midX) * scaleX,
-                        y: (btn.rect.midY) * scaleY
-                    )
+                    .contentShape(Rectangle())
+                    .offset(x: btn.rect.minX * scaleX, y: btn.rect.minY * scaleY)
                 }
             }
         }
-        .frame(width: fittedWidth, height: fittedHeight)
+        .frame(width: fittedWidth, height: fittedHeight, alignment: .topLeading)
         .clipped()
         .saturation(vm.sceneState.monochromeTintHex != nil ? 0 : 1)
         .colorInvertIf(vm.sceneState.isInvertedColors)
@@ -592,7 +624,7 @@ private struct NativeVNPlayerView: View {
     }
 
     @ViewBuilder
-    private func spriteView(
+    private func passiveSpriteView(
         sprite: VNSpriteLayer,
         image: UIImage,
         canvasSize: CGSize,
@@ -607,19 +639,12 @@ private struct NativeVNPlayerView: View {
         if sprite.alignment == .custom {
             let w = image.size.width * scaleX * max(0.05, abs(sprite.scaleX))
             let h = image.size.height * scaleY * max(0.05, abs(sprite.scaleY))
-            let posX = sprite.isCentered ? (sprite.x * scaleX) : (sprite.x * scaleX + w / 2)
-            let posY = sprite.isCentered ? (sprite.y * scaleY) : (sprite.y * scaleY + h / 2)
+            let originX = sprite.isCentered ? (sprite.x * scaleX - w / 2) : (sprite.x * scaleX)
+            let originY = sprite.isCentered ? (sprite.y * scaleY - h / 2) : (sprite.y * scaleY)
             baseView
                 .frame(width: w, height: h)
                 .rotationEffect(.degrees(sprite.rotationDegrees))
-                .position(x: posX, y: posY)
-                .onTapGesture {
-                    if sprite.buttonID != nil {
-                        vm.triggerSpriteButton(sprite)
-                    } else {
-                        vm.handleTap(settings: store.settings)
-                    }
-                }
+                .offset(x: originX, y: originY)
         } else {
             let xRatio: CGFloat = {
                 switch sprite.alignment {
@@ -628,10 +653,42 @@ private struct NativeVNPlayerView: View {
                 default: return 0.50
                 }
             }()
+            let targetH = canvasSize.height * 0.90
+            let aspect = image.size.width / max(1, image.size.height)
+            let targetW = targetH * aspect
             baseView
-                .frame(maxHeight: canvasSize.height * 0.90)
-                .position(x: canvasSize.width * xRatio, y: canvasSize.height * 0.54)
+                .frame(width: targetW, height: targetH)
+                .offset(
+                    x: canvasSize.width * xRatio - targetW / 2,
+                    y: canvasSize.height - targetH
+                )
         }
+    }
+
+    private func interactiveSpriteButton(
+        sprite: VNSpriteLayer,
+        image: UIImage,
+        scaleX: CGFloat,
+        scaleY: CGFloat
+    ) -> some View {
+        let w = max(24, image.size.width * scaleX * max(0.05, abs(sprite.scaleX)))
+        let h = max(24, image.size.height * scaleY * max(0.05, abs(sprite.scaleY)))
+        let originX = sprite.isCentered ? (sprite.x * scaleX - w / 2) : (sprite.x * scaleX)
+        let originY = sprite.isCentered ? (sprite.y * scaleY - h / 2) : (sprite.y * scaleY)
+
+        return Button {
+            vm.triggerSpriteButton(sprite)
+        } label: {
+            Image(uiImage: image)
+                .resizable()
+                .aspectRatio(contentMode: .fit)
+                .opacity(sprite.opacity)
+                .frame(width: w, height: h)
+                .rotationEffect(.degrees(sprite.rotationDegrees))
+        }
+        .buttonStyle(.plain)
+        .contentShape(Rectangle())
+        .offset(x: originX, y: originY)
     }
 
     private var topHeaderBar: some View {
