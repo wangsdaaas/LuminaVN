@@ -316,18 +316,31 @@ cmake --install "${WORK_DIR}/build/sdl2_ttf"
 # Ensure vendored libfreetype.a is copied into OUT_LIB if install did not place it there
 find "${WORK_DIR}/build/sdl2_ttf" -name "libfreetype*.a" -exec cp -f {} "${OUT_LIB}/libfreetype.a" \;
 
-# 4. SDL2_mixer (full vendored libogg + libvorbis/vorbisfile + libopus/opusfile + minimp3 + dr_flac + WAV)
-clone_if_needed "https://github.com/libsdl-org/SDL_mixer.git" "release-2.8.1" "${WORK_DIR}/src/SDL_mixer"
+# 4. SDL2_mixer (SDL2 HEAD: libogg + libvorbis/ov_read_float + libopus/opusfile + minimp3 scalar + dr_flac + WAV)
+clone_if_needed "https://github.com/libsdl-org/SDL_mixer.git" "SDL2" "${WORK_DIR}/src/SDL_mixer"
 git -C "${WORK_DIR}/src/SDL_mixer" submodule update --init --depth 1 external/ogg external/vorbis external/opus external/opusfile
 
 # Patch SDL_mixer:
-# 1) Don't hold Mix_LockAudio() across full voice/SE decode in Mix_LoadMusic_RW for reentrant per-instance codecs
-#    (prevents CoreAudio outputCallback starvation/pops whenever a character voice .ogg is loaded during BGM!)
-# 2) Handle transient OV_HOLE gracefully in music_ogg.c without dropping an audio frame to silence
-python3 - "${WORK_DIR}/src/SDL_mixer/src/mixer.c" "${WORK_DIR}/src/SDL_mixer/src/codecs/music_ogg.c" <<'PYEOF'
+# 1) mixer.c: Don't hold Mix_LockAudio() across full voice/SE decode for reentrant codecs,
+#    and fix checkchunkintegral() frame_width for 32-bit float (AUDIO_F32SYS) chunks!
+# 2) utils.c: Support decimal seconds (e.g. LOOPSTART=12.500) in _Mix_ParseTime() so seconds tags
+#    are never misparsed as tiny sample counts (which caused 2-3ms buzzing micro-loops!).
+# 3) music_ogg.c: Decode Ogg Vorbis directly as native 32-bit float via ov_read_float()
+#    (eliminates S16 quantization/clipping & S16->F32 conversion), update section before interleaving,
+#    recover cleanly from OV_HOLE, and reject corrupt <0.25s micro-loop tags.
+# 4) music_opus.c: Fix upstream loop_end subtraction bug (frames vs bytes), recover from OP_HOLE,
+#    and reject <0.25s micro-loop tags.
+# 5) music_minimp3.c: Define MINIMP3_NO_SIMD so MP3 uses portable scalar C (no ARM64 NEON glitches).
+python3 - \
+  "${WORK_DIR}/src/SDL_mixer/src/mixer.c" \
+  "${WORK_DIR}/src/SDL_mixer/src/utils.c" \
+  "${WORK_DIR}/src/SDL_mixer/src/codecs/music_ogg.c" \
+  "${WORK_DIR}/src/SDL_mixer/src/codecs/music_opus.c" \
+  "${WORK_DIR}/src/SDL_mixer/src/codecs/music_minimp3.c" <<'PYEOF'
 import sys
-mixer_p, ogg_p = sys.argv[1], sys.argv[2]
+mixer_p, utils_p, ogg_p, opus_p, mp3_p = sys.argv[1:6]
 
+# 1) mixer.c
 mtxt = open(mixer_p, encoding='utf-8').read().replace('\r\n', '\n')
 if 'lumina_needs_lock' not in mtxt:
     old_lock = '''    Mix_LockAudio();
@@ -360,24 +373,246 @@ if 'lumina_needs_lock' not in mtxt:
     }'''
     assert old_unlock in mtxt, f"Mix_UnlockAudio marker not found in {mixer_p}"
     mtxt = mtxt.replace(old_unlock, new_unlock, 1)
-    open(mixer_p, 'w', encoding='utf-8').write(mtxt)
-    print("Patched SDL_mixer mixer.c for non-blocking per-instance voice/SE decoding.")
 
-otxt = open(ogg_p, encoding='utf-8').read().replace('\r\n', '\n')
-if 'amount == OV_HOLE' not in otxt:
-    old_ov = '''    if (amount < 0) {
-        return set_ov_error("ov_read", amount);
+old_chk = '''static int checkchunkintegral(Mix_Chunk *chunk)
+{
+    int frame_width = 1;
+
+    if ((mixer.format & 0xFF) == 16) frame_width = 2;
+    frame_width *= mixer.channels;
+    while (chunk->alen % frame_width) chunk->alen--;
+    return chunk->alen;
+}'''
+new_chk = '''static int checkchunkintegral(Mix_Chunk *chunk)
+{
+    int frame_width = (SDL_AUDIO_BITSIZE(mixer.format) / 8) * mixer.channels;
+    if (frame_width < 1) frame_width = 1;
+    while (chunk->alen % frame_width) chunk->alen--;
+    return chunk->alen;
+}'''
+if 'SDL_AUDIO_BITSIZE(mixer.format)' not in mtxt:
+    assert old_chk in mtxt, f"checkchunkintegral marker not found in {mixer_p}"
+    mtxt = mtxt.replace(old_chk, new_chk, 1)
+open(mixer_p, 'w', encoding='utf-8').write(mtxt)
+print("Patched SDL_mixer mixer.c (non-blocking decode + F32 checkchunkintegral).")
+
+# 2) utils.c
+utxt = open(utils_p, encoding='utf-8').read().replace('\r\n', '\n')
+old_pt = '''    /* Time is directly expressed as a sample position */
+    if (SDL_strchr(time, ':') == NULL) {
+        return SDL_strtoll(time, NULL, 10);
     }'''
-    new_ov = '''    if (amount == OV_HOLE) {
+new_pt = '''    /* Time is directly expressed as a sample position (or decimal seconds if '.' present) */
+    if (SDL_strchr(time, ':') == NULL) {
+        if (SDL_strchr(time, '.') != NULL) {
+            double sec = SDL_atof(time);
+            return (sec < 0.0) ? -1 : (Sint64)(sec * (double)samplerate_hz);
+        }
+        return SDL_strtoll(time, NULL, 10);
+    }'''
+if "SDL_strchr(time, '.') != NULL" not in utxt:
+    assert old_pt in utxt, f"_Mix_ParseTime marker not found in {utils_p}"
+    utxt = utxt.replace(old_pt, new_pt, 1)
+    open(utils_p, 'w', encoding='utf-8').write(utxt)
+    print("Patched SDL_mixer utils.c decimal-second _Mix_ParseTime handling.")
+
+# 3) music_ogg.c (pure float ov_read_float + OV_HOLE recovery + safe loop tags)
+otxt = open(ogg_p, encoding='utf-8').read().replace('\r\n', '\n')
+if 'ov_read_float' not in otxt:
+    old_struct_fn = '    long (*ov_read)(OggVorbis_File *vf,char *buffer,int length, int bigendianp,int word,int sgned,int *bitstream);'
+    new_struct_fn = (
+        '    long (*ov_read)(OggVorbis_File *vf,char *buffer,int length, int bigendianp,int word,int sgned,int *bitstream);\n'
+        '    long (*ov_read_float)(OggVorbis_File *vf,float ***pcm_channels,int samples,int *bitstream);'
+    )
+    assert old_struct_fn in otxt, f"ov_read struct field not found in {ogg_p}"
+    otxt = otxt.replace(old_struct_fn, new_struct_fn, 1)
+
+    old_load_fn = '        FUNCTION_LOADER(ov_read, long (*)(OggVorbis_File *,char *,int,int,int,int,int *))'
+    new_load_fn = (
+        '        FUNCTION_LOADER(ov_read, long (*)(OggVorbis_File *,char *,int,int,int,int,int *))\n'
+        '        FUNCTION_LOADER(ov_read_float, long (*)(OggVorbis_File *,float ***,int,int *))'
+    )
+    assert old_load_fn in otxt, f"ov_read FUNCTION_LOADER not found in {ogg_p}"
+    otxt = otxt.replace(old_load_fn, new_load_fn, 1)
+
+    old_upd = '''    music->stream = SDL_NewAudioStream(AUDIO_S16SYS, (Uint8)vi->channels, (int)vi->rate,
+                                       music_spec.format, music_spec.channels, music_spec.freq);
+    if (!music->stream) {
+        SDL_free(music->buffer);
+        music->buffer      = NULL;
+        music->buffer_size = 0;
+        return -1;
+    }
+
+    new_buffer_size = music_spec.samples * (int)sizeof(Sint16) * vi->channels;'''
+    new_upd = '''#ifdef OGG_USE_TREMOR
+    music->stream = SDL_NewAudioStream(AUDIO_S16SYS, (Uint8)vi->channels, (int)vi->rate,
+                                       music_spec.format, music_spec.channels, music_spec.freq);
+#else
+    music->stream = SDL_NewAudioStream(AUDIO_F32SYS, (Uint8)vi->channels, (int)vi->rate,
+                                       music_spec.format, music_spec.channels, music_spec.freq);
+#endif
+    if (!music->stream) {
+        SDL_free(music->buffer);
+        music->buffer      = NULL;
+        music->buffer_size = 0;
+        return -1;
+    }
+
+#ifdef OGG_USE_TREMOR
+    new_buffer_size = music_spec.samples * (int)sizeof(Sint16) * vi->channels;
+#else
+    new_buffer_size = music_spec.samples * (int)sizeof(float) * vi->channels;
+#endif'''
+    assert old_upd in otxt, f"OGG_UpdateSection stream/buffer block not found in {ogg_p}"
+    otxt = otxt.replace(old_upd, new_upd, 1)
+
+    old_loop_chk = '''    full_length = vorbis.ov_pcm_total(&music->vf, -1);
+    if ((music->loop_end > 0) && (music->loop_end <= full_length) &&
+        (music->loop_start < music->loop_end)) {
+        music->loop = 1;
+    }'''
+    new_loop_chk = '''    full_length = vorbis.ov_pcm_total(&music->vf, -1);
+    if ((music->loop_end > 0) && (music->loop_end <= full_length) &&
+        (music->loop_start < music->loop_end) &&
+        ((music->loop_end - music->loop_start) >= (rate / 4))) {
+        music->loop = 1;
+    }'''
+    assert old_loop_chk in otxt, f"OGG loop_end check not found in {ogg_p}"
+    otxt = otxt.replace(old_loop_chk, new_loop_chk, 1)
+
+    old_get = '''    section = music->section;
+#ifdef OGG_USE_TREMOR
+    amount = (int)vorbis.ov_read(&music->vf, music->buffer, music->buffer_size, &section);
+#else
+    amount = (int)vorbis.ov_read(&music->vf, music->buffer, music->buffer_size, SDL_BYTEORDER == SDL_BIG_ENDIAN, (int)sizeof(Sint16), 1, &section);
+#endif
+    if (amount < 0) {
+        return set_ov_error("ov_read", amount);
+    }
+
+    if (section != music->section) {
+        music->section = section;
+        if (OGG_UpdateSection(music) < 0) {
+            return -1;
+        }
+    }
+
+    remap_channels_vorbis_s16((Sint16 *)music->buffer,
+                              amount / (int)sizeof(Sint16),
+                              music->vi.channels);
+
+    pcmPos = vorbis.ov_pcm_tell(&music->vf);
+    if (music->loop && (music->play_count != 1) && (pcmPos >= music->loop_end)) {
+        amount -= (int)((pcmPos - music->loop_end) * music->vi.channels) * (int)sizeof(Sint16);'''
+    new_get = '''    section = music->section;
+#ifdef OGG_USE_TREMOR
+    amount = (int)vorbis.ov_read(&music->vf, music->buffer, music->buffer_size, &section);
+    if (amount == OV_HOLE) {
         return 0;
     }
     if (amount < 0) {
         return set_ov_error("ov_read", amount);
-    }'''
-    assert old_ov in otxt, f"ov_read error block not found in {ogg_p}"
-    otxt = otxt.replace(old_ov, new_ov, 1)
+    }
+    if (section != music->section) {
+        music->section = section;
+        if (OGG_UpdateSection(music) < 0) {
+            return -1;
+        }
+    }
+    remap_channels_vorbis_s16((Sint16 *)music->buffer,
+                              amount / (int)sizeof(Sint16),
+                              music->vi.channels);
+#else
+    {
+        float **pcm = NULL;
+        long samples = vorbis.ov_read_float(&music->vf, &pcm, (int)music_spec.samples, &section);
+        if (samples == OV_HOLE) {
+            return 0;
+        }
+        if (samples < 0) {
+            return set_ov_error("ov_read_float", (int)samples);
+        }
+        if (section != music->section) {
+            music->section = section;
+            if (OGG_UpdateSection(music) < 0) {
+                return -1;
+            }
+        }
+        if (samples > 0 && pcm != NULL) {
+            int ch = music->vi.channels;
+            float *dst = (float *)music->buffer;
+            int si, sc;
+            for (si = 0; si < (int)samples; ++si) {
+                for (sc = 0; sc < ch; ++sc) {
+                    dst[si * ch + sc] = pcm[sc][si];
+                }
+            }
+            remap_channels_vorbis_flt(dst, (int)samples * ch, ch);
+            amount = (int)samples * ch * (int)sizeof(float);
+        } else {
+            amount = 0;
+        }
+    }
+#endif
+
+    pcmPos = vorbis.ov_pcm_tell(&music->vf);
+    if (music->loop && (music->play_count != 1) && (pcmPos >= music->loop_end)) {
+#ifdef OGG_USE_TREMOR
+        amount -= (int)((pcmPos - music->loop_end) * music->vi.channels) * (int)sizeof(Sint16);
+#else
+        amount -= (int)((pcmPos - music->loop_end) * music->vi.channels) * (int)sizeof(float);
+#endif'''
+    assert old_get in otxt, f"OGG_GetSome read block not found in {ogg_p}"
+    otxt = otxt.replace(old_get, new_get, 1)
     open(ogg_p, 'w', encoding='utf-8').write(otxt)
-    print("Patched SDL_mixer music_ogg.c to recover cleanly from OV_HOLE.")
+    print("Patched SDL_mixer music_ogg.c (native F32 ov_read_float + OV_HOLE + safe loop guard).")
+
+# 4) music_opus.c
+ptxt = open(opus_p, encoding='utf-8').read().replace('\r\n', '\n')
+if 'samples == OP_HOLE' not in ptxt:
+    old_op_loop_chk = '''    full_length = opus.op_pcm_total(music->of, -1);
+    if ((music->loop_end > 0) && (music->loop_end <= full_length) &&
+        (music->loop_start < music->loop_end)) {
+        music->loop = 1;
+    }'''
+    new_op_loop_chk = '''    full_length = opus.op_pcm_total(music->of, -1);
+    if ((music->loop_end > 0) && (music->loop_end <= full_length) &&
+        (music->loop_start < music->loop_end) &&
+        ((music->loop_end - music->loop_start) >= 12000)) {
+        music->loop = 1;
+    }'''
+    assert old_op_loop_chk in ptxt, f"OPUS loop_end check not found in {opus_p}"
+    ptxt = ptxt.replace(old_op_loop_chk, new_op_loop_chk, 1)
+
+    old_op_read = '''    if (samples < 0) {
+        return set_op_error("op_read", samples);
+    }'''
+    new_op_read = '''    if (samples == OP_HOLE) {
+        return 0;
+    }
+    if (samples < 0) {
+        return set_op_error("op_read", samples);
+    }'''
+    assert old_op_read in ptxt, f"OPUS op_read error block not found in {opus_p}"
+    ptxt = ptxt.replace(old_op_read, new_op_read, 1)
+
+    old_op_sub = '        samples -= (int)((pcmPos - music->loop_end) * music->op_info->channel_count) * (int)sizeof(Sint16);'
+    new_op_sub = '        samples -= (int)(pcmPos - music->loop_end);'
+    assert old_op_sub in ptxt, f"OPUS loop_end subtraction bug not found in {opus_p}"
+    ptxt = ptxt.replace(old_op_sub, new_op_sub, 1)
+    open(opus_p, 'w', encoding='utf-8').write(ptxt)
+    print("Patched SDL_mixer music_opus.c (loop_end units fix + OP_HOLE recovery + safe loop guard).")
+
+# 5) music_minimp3.c (disable ARM64 NEON SIMD -> pure portable scalar C)
+m3txt = open(mp3_p, encoding='utf-8').read().replace('\r\n', '\n')
+if 'MINIMP3_NO_SIMD' not in m3txt:
+    old_m3 = '#define MINIMP3_NO_STDIO'
+    new_m3 = '#define MINIMP3_NO_STDIO\n#define MINIMP3_NO_SIMD'
+    assert old_m3 in m3txt, f"MINIMP3_NO_STDIO not found in {mp3_p}"
+    m3txt = m3txt.replace(old_m3, new_m3, 1)
+    open(mp3_p, 'w', encoding='utf-8').write(m3txt)
+    print("Patched SDL_mixer music_minimp3.c with MINIMP3_NO_SIMD.")
 PYEOF
 
 echo "==> Building SDL2_mixer (libvorbis + libopus + minimp3 + dr_flac + WAV)..."
@@ -484,7 +719,7 @@ utils_h_path = os.path.join(src_dir, 'Utils.h')
 utils_h = open(utils_h_path, encoding='utf-8', errors='replace').read()
 if 'g_lumina_last_error' not in utils_h:
     old_ext = 'extern std::string g_stderrpath;'
-    new_ext = 'extern std::string g_stderrpath;\nextern std::string g_lumina_last_error;\nextern std::string g_lumina_last_audio_error;'
+    new_ext = 'extern std::string g_stderrpath;\nextern std::string g_lumina_last_error;\nextern std::string g_lumina_last_audio_error;\nextern std::string g_lumina_bgm_xray;\nextern unsigned int g_lumina_ch_gen[64];'
     assert old_ext in utils_h, "g_stderrpath not found in Utils.h"
     utils_h = utils_h.replace(old_ext, new_ext, 1)
 
@@ -682,9 +917,51 @@ if 'SDL_WINDOWEVENT_SIZE_CHANGED' not in ev:
     ev = ev.replace(old_resize, new_resize, 1)
     print("Patched ONScripter_event.cpp SDL_WINDOWEVENT_SIZE_CHANGED handling.")
 
+# Guard ONS_CHUNK_EVENT with per-channel generation + !Mix_Playing so stale events never kill new chunks
+old_chunk_ev = '''    else if ( event.type == ONS_CHUNK_EVENT ){ // for processing btntim2 and automode correctly
+        if ( wave_sample[event.user.code] ){
+            Mix_FreeChunk( wave_sample[event.user.code] );
+            wave_sample[event.user.code] = NULL;'''
+new_chunk_ev = '''    else if ( event.type == ONS_CHUNK_EVENT ){ // for processing btntim2 and automode correctly
+        int ch = event.user.code;
+        bool gen_match = (ch < 0 || ch >= 64) ? true : ((size_t)event.user.data1 == (size_t)g_lumina_ch_gen[ch]);
+        if ( gen_match && ch >= 0 && !Mix_Playing(ch) && wave_sample[ch] ){
+            Mix_FreeChunk( wave_sample[ch] );
+            wave_sample[ch] = NULL;'''
+if 'gen_match' not in ev:
+    assert old_chunk_ev in ev, "ONS_CHUNK_EVENT block not found in ONScripter_event.cpp"
+    ev = ev.replace(old_chunk_ev, new_chunk_ev, 1)
+    print("Patched ONScripter_event.cpp ONS_CHUNK_EVENT generation guard.")
+
+old_wave_cb = '''extern "C" void waveCallback( int channel )
+{
+    if (!Mix_Playing(channel)) {
+        SDL_Event event;
+        event.type = ONS_CHUNK_EVENT;
+        event.user.code = channel;
+        SDL_PushEvent(&event);
+    }
+}'''
+new_wave_cb = '''extern "C" void waveCallback( int channel )
+{
+    if (!Mix_Playing(channel)) {
+        SDL_Event event;
+        SDL_zero(event);
+        event.type = ONS_CHUNK_EVENT;
+        event.user.code = channel;
+        event.user.data1 = (channel >= 0 && channel < 64) ? (void *)(size_t)g_lumina_ch_gen[channel] : NULL;
+        SDL_PushEvent(&event);
+    }
+}'''
+if 'g_lumina_ch_gen[channel]' not in ev:
+    assert old_wave_cb in ev, "waveCallback block not found in ONScripter_event.cpp"
+    ev = ev.replace(old_wave_cb, new_wave_cb, 1)
+    print("Patched ONScripter_event.cpp waveCallback generation tag.")
+
 open(ev_path, 'w', encoding='utf-8').write(ev)
 
-# 1b. Fix upstream OnscripterYuri playAVI() iOS loop_flag typo + improve music volume/hook & audio logging
+# 1b. Fix upstream OnscripterYuri playAVI() iOS loop_flag typo, fix playWave halt/free race,
+#     add Mix_LoadMUS_RW(freesrc=1), Mix_VolumeMusic headroom, audio error tracking & BGM X-Ray diagnostics
 snd_path = os.path.join(src_dir, 'ONScripter_sound.cpp')
 snd = open(snd_path, encoding='utf-8', errors='replace').read().replace('\r\n', '\n')
 avi_idx = snd.find('ONScripter::playAVI(')
@@ -694,7 +971,25 @@ if avi_idx != -1:
     snd = head + tail
     print("Patched ONScripter_sound.cpp playAVI iOS loop_flag typo.")
 
-old_mus_block = '''        music_info = Mix_LoadMUS_RW( SDL_RWFromMem( buffer, length ), 0);
+old_play_load = '''    unsigned char *buffer;
+
+    if (format & SOUND_MUSIC && 
+        length == music_buffer_length &&
+        music_buffer ){
+        buffer = music_buffer;
+    }
+    else{
+        buffer = new(std::nothrow) unsigned char[length];
+        if (buffer == NULL){
+            utils::printError("failed to load [%s] because file size [%lu] is too large.\\n", filename, length);
+            return SOUND_NONE;
+        }
+        script_h.cBR->getFile( filename, buffer );
+    }
+    
+    if (format & SOUND_MUSIC){
+#if SDL_MIXER_MAJOR_VERSION >= 2
+        music_info = Mix_LoadMUS_RW( SDL_RWFromMem( buffer, length ), 0);
 #else
         music_info = Mix_LoadMUS_RW(SDL_RWFromMem(buffer, length));
 #endif
@@ -707,8 +1002,33 @@ old_mus_block = '''        music_info = Mix_LoadMUS_RW( SDL_RWFromMem( buffer, l
             music_buffer_length = length;
             return SOUND_MUSIC;
         }
-        Mix_HookMusicFinished(musicFinishCallback);'''
-new_mus_block = '''        music_info = Mix_LoadMUS_RW( SDL_RWFromMem( buffer, length ), 1);
+        Mix_HookMusicFinished(musicFinishCallback);
+    }'''
+new_play_load = '''    unsigned char *buffer;
+    static int s_lumina_mus_loc = BaseReader::ARCHIVE_TYPE_NONE;
+    static size_t s_lumina_mus_actual = 0;
+    int lumina_loc = BaseReader::ARCHIVE_TYPE_NONE;
+    size_t lumina_actual = (size_t)length;
+
+    if (format & SOUND_MUSIC && 
+        length == music_buffer_length &&
+        music_buffer ){
+        buffer = music_buffer;
+        lumina_loc = s_lumina_mus_loc;
+        lumina_actual = s_lumina_mus_actual;
+    }
+    else{
+        buffer = new(std::nothrow) unsigned char[length];
+        if (buffer == NULL){
+            utils::printError("failed to load [%s] because file size [%lu] is too large.\\n", filename, length);
+            return SOUND_NONE;
+        }
+        lumina_actual = script_h.cBR->getFile( filename, buffer, &lumina_loc );
+    }
+    
+    if (format & SOUND_MUSIC){
+#if SDL_MIXER_MAJOR_VERSION >= 2
+        music_info = Mix_LoadMUS_RW( SDL_RWFromMem( buffer, length ), 1);
 #else
         music_info = Mix_LoadMUS_RW(SDL_RWFromMem(buffer, length));
 #endif
@@ -716,21 +1036,142 @@ new_mus_block = '''        music_info = Mix_LoadMUS_RW( SDL_RWFromMem( buffer, l
             g_lumina_last_audio_error = Mix_GetError();
             utils::printError("can't load music [%s]: %s\\n", filename, Mix_GetError());
         }
+        {
+            const char *srcTag = (lumina_loc == BaseReader::ARCHIVE_TYPE_NSA) ? "NSA" :
+                                 (lumina_loc == BaseReader::ARCHIVE_TYPE_NS2) ? "NS2" :
+                                 (lumina_loc == BaseReader::ARCHIVE_TYPE_SAR) ? "SAR" : "Direct";
+            const char *mtype = "NONE";
+            if (music_info) {
+                switch (Mix_GetMusicType(music_info)) {
+                    case MUS_OGG: mtype = "OGG"; break;
+                    case MUS_OPUS: mtype = "OPUS"; break;
+                    case MUS_MP3: mtype = "MP3"; break;
+                    case MUS_WAV: mtype = "WAV"; break;
+                    case MUS_FLAC: mtype = "FLAC"; break;
+                    case MUS_MID: mtype = "MID"; break;
+                    case MUS_MOD: mtype = "MOD"; break;
+                    default: mtype = "OTHER"; break;
+                }
+            }
+            char hdrDesc[128];
+            hdrDesc[0] = '\\0';
+            if (length >= 48 && memcmp(buffer, "OggS", 4) == 0) {
+                int off = 27 + (int)buffer[26];
+                if (off + 28 <= length && buffer[off] == 1 && memcmp(buffer + off + 1, "vorbis", 6) == 0) {
+                    int vch = (int)buffer[off + 11];
+                    unsigned int vrate = (unsigned int)buffer[off+12] | ((unsigned int)buffer[off+13]<<8) |
+                                         ((unsigned int)buffer[off+14]<<16) | ((unsigned int)buffer[off+15]<<24);
+                    int vnom = (int)((unsigned int)buffer[off+20] | ((unsigned int)buffer[off+21]<<8) |
+                                     ((unsigned int)buffer[off+22]<<16) | ((unsigned int)buffer[off+23]<<24));
+                    snprintf(hdrDesc, sizeof(hdrDesc), "Vorbis %uHz %dch %dk", vrate, vch, vnom / 1000);
+                } else if (off + 16 <= length && memcmp(buffer + off, "OpusHead", 8) == 0) {
+                    int och = (int)buffer[off + 9];
+                    unsigned int orate = (unsigned int)buffer[off+12] | ((unsigned int)buffer[off+13]<<8) |
+                                         ((unsigned int)buffer[off+14]<<16) | ((unsigned int)buffer[off+15]<<24);
+                    snprintf(hdrDesc, sizeof(hdrDesc), "Opus in=%uHz %dch", orate, och);
+                } else {
+                    snprintf(hdrDesc, sizeof(hdrDesc), "Ogg(off=%d)", off);
+                }
+            } else if (length >= 36 && memcmp(buffer, "RIFF", 4) == 0 && memcmp(buffer + 8, "WAVE", 4) == 0) {
+                unsigned int wfmt = (unsigned int)buffer[20] | ((unsigned int)buffer[21]<<8);
+                unsigned int wch = (unsigned int)buffer[22] | ((unsigned int)buffer[23]<<8);
+                unsigned int wrate = (unsigned int)buffer[24] | ((unsigned int)buffer[25]<<8) |
+                                     ((unsigned int)buffer[26]<<16) | ((unsigned int)buffer[27]<<24);
+                unsigned int wbits = (unsigned int)buffer[34] | ((unsigned int)buffer[35]<<8);
+                snprintf(hdrDesc, sizeof(hdrDesc), "WAV fmt=%u %uHz %uch %ub", wfmt, wrate, wch, wbits);
+            } else if (length >= 4 && (memcmp(buffer, "ID3", 3) == 0 || (buffer[0] == 0xFF && (buffer[1] & 0xE0) == 0xE0))) {
+                snprintf(hdrDesc, sizeof(hdrDesc), "MP3/ID3");
+            } else {
+                snprintf(hdrDesc, sizeof(hdrDesc), "Raw");
+            }
+            char hexBuf[32];
+            int hn = (length < 8) ? (int)length : 8;
+            int hp = 0;
+            for (int hi = 0; hi < hn; ++hi) {
+                hp += snprintf(hexBuf + hp, sizeof(hexBuf) - (size_t)hp, "%02X", (unsigned int)buffer[hi]);
+            }
+            hexBuf[hp] = '\\0';
+            double dur = music_info ? Mix_MusicDuration(music_info) : -1.0;
+            double ls = music_info ? Mix_GetMusicLoopStartTime(music_info) : -1.0;
+            double le = music_info ? Mix_GetMusicLoopEndTime(music_info) : -1.0;
+            char xbuf[320];
+            snprintf(xbuf, sizeof(xbuf),
+                "type=%s src=%s len=%zu/%ld [%s] dur=%.1fs loop=%.2f..%.2f hex=%s",
+                mtype, srcTag, lumina_actual, length, hdrDesc, dur, ls, le, hexBuf);
+            g_lumina_bgm_xray = xbuf;
+        }
         Mix_VolumeMusic( music_volume * 104 / 100 );
         Mix_HookMusicFinished(musicFinishCallback);
         if ( music_info && Mix_PlayMusic( music_info, (music_play_loop_flag&&music_loopback_offset==0.0)?-1:0 ) == 0 ){
             music_buffer = buffer;
             music_buffer_length = length;
+            s_lumina_mus_loc = lumina_loc;
+            s_lumina_mus_actual = lumina_actual;
             return SOUND_MUSIC;
         }
         if (music_info) {
             g_lumina_last_audio_error = Mix_GetError();
             utils::printError("Mix_PlayMusic failed [%s]: %s\\n", filename, Mix_GetError());
-        }'''
-if 'g_lumina_last_audio_error' not in snd:
-    assert old_mus_block in snd, "music_info block not found in ONScripter_sound.cpp"
-    snd = snd.replace(old_mus_block, new_mus_block, 1)
-    print("Patched ONScripter_sound.cpp Mix_LoadMUS_RW(freesrc=1), Mix_VolumeMusic headroom & audio error tracking.")
+        }
+    }'''
+if 'g_lumina_bgm_xray' not in snd:
+    assert old_play_load in snd, "playSound music block not found in ONScripter_sound.cpp"
+    snd = snd.replace(old_play_load, new_play_load, 1)
+    print("Patched ONScripter_sound.cpp with Mix_LoadMUS_RW(freesrc=1), headroom, audio error & BGM X-Ray.")
+
+old_play_wave = '''int ONScripter::playWave(Mix_Chunk *chunk, int format, bool loop_flag, int channel)
+{
+    if (!chunk) return -1;
+
+    Mix_Pause( channel );
+    if      (channel == 0)               Mix_Volume( channel, voice_volume * MIX_MAX_VOLUME / 100 );
+    else if (channel == MIX_BGM_CHANNEL) Mix_Volume( channel, music_volume * MIX_MAX_VOLUME / 100 );
+    else                                 Mix_Volume( channel, se_volume * MIX_MAX_VOLUME / 100 );
+
+    if ( !(format & SOUND_PRELOAD) )
+        Mix_PlayChannel( channel, chunk, loop_flag?-1:0 );
+
+    if ( wave_sample[channel] ) Mix_FreeChunk( wave_sample[channel] );
+    wave_sample[channel] = chunk;
+
+    return 0;
+}'''
+new_play_wave = '''int ONScripter::playWave(Mix_Chunk *chunk, int format, bool loop_flag, int channel)
+{
+    if (!chunk) return -1;
+
+    Mix_HaltChannel( channel );
+    if ( wave_sample[channel] ) {
+        Mix_FreeChunk( wave_sample[channel] );
+        wave_sample[channel] = NULL;
+    }
+    if (channel >= 0 && channel < 64) {
+        g_lumina_ch_gen[channel]++;
+    }
+    if      (channel == 0)               Mix_Volume( channel, voice_volume * MIX_MAX_VOLUME / 100 );
+    else if (channel == MIX_BGM_CHANNEL) Mix_Volume( channel, music_volume * MIX_MAX_VOLUME / 100 );
+    else                                 Mix_Volume( channel, se_volume * MIX_MAX_VOLUME / 100 );
+
+    wave_sample[channel] = chunk;
+    if ( !(format & SOUND_PRELOAD) )
+        Mix_PlayChannel( channel, chunk, loop_flag?-1:0 );
+
+    return 0;
+}'''
+if 'Mix_HaltChannel( channel );' not in snd:
+    assert old_play_wave in snd, "playWave block not found in ONScripter_sound.cpp"
+    snd = snd.replace(old_play_wave, new_play_wave, 1)
+    print("Patched ONScripter_sound.cpp playWave halt/free order + channel generation counter.")
+
+old_stop_bgm_clr = '''    if ( !continue_flag ){
+        setStr( &music_file_name, NULL );'''
+new_stop_bgm_clr = '''    if ( !continue_flag ){
+        g_lumina_bgm_xray.clear();
+        setStr( &music_file_name, NULL );'''
+if 'g_lumina_bgm_xray.clear();' not in snd:
+    assert old_stop_bgm_clr in snd, "stopBGM !continue_flag marker not found in ONScripter_sound.cpp"
+    snd = snd.replace(old_stop_bgm_clr, new_stop_bgm_clr, 1)
+    print("Patched ONScripter_sound.cpp stopBGM to clear BGM X-Ray metadata.")
 open(snd_path, 'w', encoding='utf-8').write(snd)
 
 # 1b2. Fix Metal swapchain stale-frame readback bug in ofscopyCommand() & bltCommand() (fixes Ever17 double-layer ghosting!)
@@ -981,6 +1422,17 @@ void ONScripter::luminaGetDiagnostics(char *outBuf, int bufSize) {
     for (int i = 0; i < MAX_SPRITE_NUM; ++i) {
         if (sprite_info[i].image_surface && sprite_info[i].visible) visSprites++;
     }
+    char actCh[128];
+    actCh[0] = '\\0';
+    int totalCh = ONS_MIX_CHANNELS + ONS_MIX_EXTRA_CHANNELS;
+    for (int i = 0; i < totalCh; ++i) {
+        if (Mix_Playing(i)) {
+            char nb[16];
+            snprintf(nb, sizeof(nb), "%s%d", actCh[0] ? "," : "", i);
+            if (strlen(actCh) + strlen(nb) + 1 < sizeof(actCh)) strcat(actCh, nb);
+        }
+    }
+    double mpos = (music_info && Mix_PlayingMusic()) ? Mix_GetMusicPosition(music_info) : -1.0;
     const char *fmtName = SDL_AUDIO_ISFLOAT(fmt) ? "F32" : "S16";
     snprintf(outBuf, (size_t)bufSize,
         "画布: %dx%d -> 输出 %dx%d (视图 %d,%d %dx%d)\\n"
@@ -988,6 +1440,8 @@ void ONScripter::luminaGetDiagnostics(char *outBuf, int bufSize) {
         "音频设备: %s (driver=%s, opened=%d, %dHz %s %dch)\\n"
         "音量: BGM=%d SE=%d Voice=%d | MixPlayingMusic=%d\\n"
         "当前BGM: %s\\n"
+        "BGM详情: %s | pos=%.1fs | loopOff=%.1fs\\n"
+        "活跃通道: %s | loopbgm=%s,%s\\n"
         "音乐解码器: %s\\n"
         "最近音频错误: %s",
         screen_width, screen_height, device_width, device_height,
@@ -997,6 +1451,9 @@ void ONScripter::luminaGetDiagnostics(char *outBuf, int bufSize) {
         audio_open_flag ? "已开启" : "未开启", drv ? drv : "none", opened, freq, fmtName, channels,
         music_volume, se_volume, voice_volume, Mix_PlayingMusic(),
         music_file_name ? music_file_name : "(无)",
+        g_lumina_bgm_xray.empty() ? "(无)" : g_lumina_bgm_xray.c_str(), mpos, music_loopback_offset,
+        actCh[0] ? actCh : "(无)",
+        loop_bgm_name[0] ? loop_bgm_name[0] : "-", loop_bgm_name[1] ? loop_bgm_name[1] : "-",
         decs[0] ? decs : "(无)",
         g_lumina_last_audio_error.empty() ? "(无)" : g_lumina_last_audio_error.c_str());
 }

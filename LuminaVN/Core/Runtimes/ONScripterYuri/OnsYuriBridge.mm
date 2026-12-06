@@ -28,6 +28,8 @@ std::string g_stdoutpath = "";
 std::string g_stderrpath = "";
 std::string g_lumina_last_error = "";
 std::string g_lumina_last_audio_error = "";
+std::string g_lumina_bgm_xray = "";
+unsigned int g_lumina_ch_gen[64] = {0};
 
 // Video playback hook referenced by ONScripter_sound.cpp on iOS
 extern "C" void playVideoIOS(const char *filename, bool click_flag, bool loop_flag) {
@@ -183,6 +185,8 @@ static LuminaOnsRunner *gActiveRunner = nil;
 
     g_lumina_last_error.clear();
     g_lumina_last_audio_error.clear();
+    g_lumina_bgm_xray.clear();
+    memset(g_lumina_ch_gen, 0, sizeof(g_lumina_ch_gen));
 
     SDL_SetMainReady();
     // Configure AVAudioSession for exclusive Playback BEFORE SDL2 opens CoreAudio
@@ -436,7 +440,7 @@ static LuminaOnsRunner *gActiveRunner = nil;
 
     ONScripter *active = gActiveOns.load();
     if (active != nullptr && [NSThread isMainThread]) {
-        char buf[1536];
+        char buf[2048];
         buf[0] = '\0';
         active->luminaGetDiagnostics(buf, (int)sizeof(buf));
         if (buf[0] != '\0') {
