@@ -243,6 +243,16 @@ if old_f10 in ev:
     print("Patched ONScripter_event.cpp F10 stretch toggle.")
 open(ev_path, 'w', encoding='utf-8').write(ev)
 
+# 1b. Fix upstream OnscripterYuri typo in playAVI() where loop_flag is undeclared on iOS
+snd_path = os.path.join(src_dir, 'ONScripter_sound.cpp')
+snd = open(snd_path, encoding='utf-8', errors='replace').read()
+avi_idx = snd.find('ONScripter::playAVI(')
+if avi_idx != -1:
+    head = snd[:avi_idx]
+    tail = snd[avi_idx:].replace('playVideoIOS(absolute_filename, click_flag, loop_flag);', 'playVideoIOS(absolute_filename, click_flag, false);', 1)
+    open(snd_path, 'w', encoding='utf-8').write(head + tail)
+    print("Patched ONScripter_sound.cpp playAVI iOS loop_flag typo.")
+
 # 2. Ensure ONScripter::quit() is idempotent, destroys SDL_Window cleanly, and add luminaGetOutputSize helper
 ons_h_path = os.path.join(src_dir, 'ONScripter.h')
 ons_h = open(ons_h_path, encoding='utf-8', errors='replace').read()
