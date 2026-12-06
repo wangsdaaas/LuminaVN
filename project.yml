@@ -50,8 +50,12 @@ targets:
           - "$(inherited)"
           - "LUMINA_HAS_ONSYURI=1"
           - "IOS=1"
-          - "SDL_MAIN_HANDLED=1"
+          - "UTF8_FILESYSTEM=1"
           - "USE_LUA=1"
+          - "USE_BUILTIN_LAYER_EFFECTS=1"
+          - "ENABLE_1BYTE_CHAR=1"
+          - "USE_PARALLEL=1"
+          - "SDL_MAIN_HANDLED=1"
         HEADER_SEARCH_PATHS:
           - "$(inherited)"
           - "$(PROJECT_DIR)/LuminaVN/Vendor/OnsYuri/include"
