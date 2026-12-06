@@ -11,9 +11,11 @@
 #include <onsyuri/ONScripter.h>
 #include <onsyuri/gbk2utf16.h>
 #include <onsyuri/sjis2utf16.h>
+#include <new>
 #include <string>
 
-// Globals expected by OnscripterYuri core translation units
+// Globals expected by OnscripterYuri core translation units (including builtin snow/oldmovie layers)
+ONScripter ons;
 Coding2UTF16 *coding2utf16 = NULL;
 std::string g_stdoutpath = "";
 std::string g_stderrpath = "";
@@ -98,28 +100,30 @@ static void luminaResolvePixelCoords(double nx, double ny, Sint32 *outX, Sint32 
             coding2utf16 = new GBK2UTF16();
         }
 
-        ONScripter *ons = new ONScripter();
-        gActiveOns = ons;
+        // Re-construct global `ons` fresh for each game session so builtin layers always see the active instance
+        ons.~ONScripter();
+        new (&ons) ONScripter();
+        gActiveOns = &ons;
 
         try {
-            ons->setArchivePath([gameRoot fileSystemRepresentation]);
-            ons->setSaveDir([saveDir fileSystemRepresentation]);
+            ons.setArchivePath([gameRoot fileSystemRepresentation]);
+            ons.setSaveDir([saveDir fileSystemRepresentation]);
 
             // Only override font when the game folder itself does not ship default.ttf
             NSString *gameFont = [gameRoot stringByAppendingPathComponent:@"default.ttf"];
             if (![[NSFileManager defaultManager] fileExistsAtPath:gameFont] && fallbackFontPath.length > 0) {
-                ons->setFontFile([fallbackFontPath fileSystemRepresentation]);
+                ons.setFontFile([fallbackFontPath fileSystemRepresentation]);
             }
 
-            ons->enableButtonShortCut();
-            ons->setFullscreenMode(stretchFullscreen ? 2 : 1);
+            ons.enableButtonShortCut();
+            ons.setFullscreenMode(stretchFullscreen ? 2 : 1);
 
-            if (ons->openScript() != 0) {
+            if (ons.openScript() != 0) {
                 errorMsg = @"无法打开 ONScripter 脚本文件（请检查 nscript.dat / 0.txt / 00.txt 及编码设置）。";
-            } else if (ons->init() != 0) {
+            } else if (ons.init() != 0) {
                 errorMsg = @"OnscripterYuri 初始化失败（请检查游戏资源或默认字体）。";
             } else {
-                ons->executeLabel();
+                ons.executeLabel();
             }
         } catch (const LuminaOnsExitSignal &sig) {
             if (sig.code != 0) {
@@ -134,11 +138,10 @@ static void luminaResolvePixelCoords(double nx, double ny, Sint32 *outX, Sint32 
         // Guarantee full SDL cleanup even if exited early via exception
         gActiveOns = nullptr;
         try {
-            ons->luminaQuit();
+            ons.luminaQuit();
         } catch (...) {
             SDL_Quit();
         }
-        delete ons;
 
         if (coding2utf16 != NULL) {
             delete coding2utf16;
