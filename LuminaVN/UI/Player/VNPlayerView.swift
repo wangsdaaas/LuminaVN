@@ -1,0 +1,759 @@
+import SwiftUI
+import UIKit
+
+@MainActor
+final class VNPlayerViewModel: ObservableObject {
+    @Published var sceneState = VNSceneState()
+    @Published var visibleCharCount: Int = 0
+    @Published var isAutoPlaying: Bool = false
+    @Published var isSkipping: Bool = false
+    @Published var isUIHidden: Bool = false
+    @Published var errorMessage: String?
+    @Published var toastMessage: String?
+    @Published var shakeOffset: CGFloat = 0
+
+    let game: VNGame
+    let gameRoot: URL
+    private var runtime: VNRuntimeEngine?
+    private var typewriterTask: Task<Void, Never>?
+    private var autoSkipTask: Task<Void, Never>?
+    private var lastText: String = ""
+    private var sessionStart = Date()
+
+    var displayedDialogueText: String {
+        let full = sceneState.fullDialogueText
+        if visibleCharCount >= full.count { return full }
+        return String(full.prefix(max(0, visibleCharCount)))
+    }
+
+    var isLineFullyRevealed: Bool {
+        visibleCharCount >= sceneState.fullDialogueText.count
+    }
+
+    init(game: VNGame, gameRoot: URL) {
+        self.game = game
+        self.gameRoot = gameRoot
+    }
+
+    func launch(settings: VNSettings) {
+        sessionStart = Date()
+        guard game.engine != .webVN else { return }
+
+        let engine: VNRuntimeEngine
+        switch game.engine {
+        case .onscripter:
+            engine = ONScripterRuntime(gameRoot: gameRoot, encoding: game.encoding)
+        case .kirikiri:
+            engine = KiriKiriRuntime(gameRoot: gameRoot, encoding: game.encoding)
+        case .webVN:
+            return
+        }
+
+        engine.updateAudioVolumes(bgm: settings.bgmVolume, se: settings.seVolume)
+        engine.onStateChanged = { [weak self] newState in
+            self?.handleStateUpdate(newState, settings: settings)
+        }
+        runtime = engine
+
+        do {
+            try engine.start()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func handleTap(settings: VNSettings) {
+        if isUIHidden {
+            isUIHidden = false
+            return
+        }
+        if isSkipping {
+            isSkipping = false
+            autoSkipTask?.cancel()
+            return
+        }
+        if !isLineFullyRevealed {
+            typewriterTask?.cancel()
+            visibleCharCount = sceneState.fullDialogueText.count
+            scheduleAutoPlayIfNeeded(settings: settings)
+            return
+        }
+        runtime?.advance()
+    }
+
+    func selectChoice(_ option: VNChoiceOption) {
+        isSkipping = false
+        runtime?.selectChoice(option)
+    }
+
+    func triggerHotspot(_ button: VNHotspotButton) {
+        isSkipping = false
+        runtime?.triggerButton(id: button.id, targetLabel: button.targetLabel, targetStorage: button.targetStorage)
+    }
+
+    func triggerSpriteButton(_ sprite: VNSpriteLayer) {
+        guard let btnID = sprite.buttonID else { return }
+        isSkipping = false
+        runtime?.triggerButton(id: btnID, targetLabel: sprite.buttonTargetLabel, targetStorage: sprite.buttonTargetStorage)
+    }
+
+    func toggleAutoPlay(settings: VNSettings) {
+        isAutoPlaying.toggle()
+        if isAutoPlaying {
+            isSkipping = false
+            scheduleAutoPlayIfNeeded(settings: settings)
+            showToast("自动播放已开启")
+        } else {
+            autoSkipTask?.cancel()
+            showToast("自动播放已关闭")
+        }
+    }
+
+    func toggleSkip(settings: VNSettings) {
+        isSkipping.toggle()
+        if isSkipping {
+            isAutoPlaying = false
+            startSkipLoop()
+            showToast("快进已开启（点击屏幕停止）")
+        } else {
+            autoSkipTask?.cancel()
+            showToast("快进已停止")
+        }
+    }
+
+    func replayVoice(_ path: String) {
+        runtime?.replayVoice(path)
+    }
+
+    func updateAudio(settings: VNSettings) {
+        runtime?.updateAudioVolumes(bgm: settings.bgmVolume, se: settings.seVolume)
+    }
+
+    func saveToSlot(_ slotIndex: Int, store: GameLibraryStore) {
+        guard let snapshotData = runtime?.captureSnapshot() else {
+            showToast("当前引擎不支持存档")
+            return
+        }
+        let thumbData = sceneState.backgroundImage?.jpegData(compressionQuality: 0.35)
+        let summary = sceneState.fullDialogueText
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let slot = VNSaveSlot(
+            slotIndex: slotIndex,
+            savedAt: Date(),
+            summaryText: summary.isEmpty ? (sceneState.chapterTitle.isEmpty ? "场景存档" : sceneState.chapterTitle) : String(summary.prefix(64)),
+            speakerName: sceneState.speakerName,
+            chapterTitle: sceneState.chapterTitle,
+            engineRawValue: game.engine.rawValue,
+            engineSnapshotData: snapshotData,
+            thumbnailData: thumbData
+        )
+        store.writeSaveSlot(slot, for: game.id)
+        showToast(slotIndex == 0 ? "已快速存档" : String(format: "已保存至存档 %02d", slotIndex))
+    }
+
+    func loadFromSlot(_ slot: VNSaveSlot) {
+        isAutoPlaying = false
+        isSkipping = false
+        autoSkipTask?.cancel()
+        if runtime?.restoreSnapshot(slot.engineSnapshotData) == true {
+            showToast("已读取 \(slot.slotTitle)")
+        } else {
+            showToast("读档失败，存档数据不兼容")
+        }
+    }
+
+    func quickLoad(store: GameLibraryStore) {
+        let slots = store.loadSaveSlots(for: game.id)
+        if let qSlot = slots[0] {
+            loadFromSlot(qSlot)
+        } else {
+            showToast("尚未创建快速存档")
+        }
+    }
+
+    func shutdown(store: GameLibraryStore) -> Double {
+        typewriterTask?.cancel()
+        autoSkipTask?.cancel()
+        runtime?.stop()
+        let elapsed = Date().timeIntervalSince(sessionStart)
+        store.recordPlaySession(gameID: game.id, durationSeconds: elapsed)
+        return elapsed
+    }
+
+    func showToast(_ message: String) {
+        toastMessage = message
+        Task {
+            try? await Task.sleep(nanoseconds: 1_800_000_000)
+            if toastMessage == message {
+                toastMessage = nil
+            }
+        }
+    }
+
+    // MARK: - Internal State Drivers
+
+    private func handleStateUpdate(_ newState: VNSceneState, settings: VNSettings) {
+        let oldQuake = sceneState.quakeToken
+        sceneState = newState
+
+        if newState.quakeToken != oldQuake {
+            triggerShake(magnitude: newState.quakeMagnitude)
+        }
+
+        if newState.isWaitingForChoice || newState.isWaitingForButton || newState.isEnded {
+            isSkipping = false
+            autoSkipTask?.cancel()
+        }
+
+        if newState.fullDialogueText != lastText {
+            lastText = newState.fullDialogueText
+            startTypewriter(for: newState.fullDialogueText, settings: settings)
+        }
+    }
+
+    private func startTypewriter(for text: String, settings: VNSettings) {
+        typewriterTask?.cancel()
+        let total = text.count
+        if total == 0 || isSkipping || settings.textSpeedCPS >= 120 {
+            visibleCharCount = total
+            scheduleAutoPlayIfNeeded(settings: settings)
+            return
+        }
+
+        visibleCharCount = 0
+        let intervalNs = UInt64(1_000_000_000.0 / max(10.0, settings.textSpeedCPS))
+        typewriterTask = Task {
+            for count in 1...total {
+                if Task.isCancelled { return }
+                visibleCharCount = count
+                try? await Task.sleep(nanoseconds: intervalNs)
+            }
+            if !Task.isCancelled {
+                scheduleAutoPlayIfNeeded(settings: settings)
+            }
+        }
+    }
+
+    private func scheduleAutoPlayIfNeeded(settings: VNSettings) {
+        guard isAutoPlaying,
+              sceneState.isWaitingForClick,
+              !sceneState.isWaitingForChoice,
+              !sceneState.isWaitingForButton,
+              !sceneState.isEnded else { return }
+
+        autoSkipTask?.cancel()
+        let delayNs = UInt64(max(0.5, settings.autoPlayDelay) * 1_000_000_000.0)
+        autoSkipTask = Task {
+            try? await Task.sleep(nanoseconds: delayNs)
+            if !Task.isCancelled && isAutoPlaying {
+                runtime?.advance()
+            }
+        }
+    }
+
+    private func startSkipLoop() {
+        autoSkipTask?.cancel()
+        autoSkipTask = Task {
+            while !Task.isCancelled && isSkipping {
+                if sceneState.isWaitingForChoice || sceneState.isWaitingForButton || sceneState.isEnded {
+                    isSkipping = false
+                    break
+                }
+                visibleCharCount = sceneState.fullDialogueText.count
+                runtime?.advance()
+                try? await Task.sleep(nanoseconds: 90_000_000)
+            }
+        }
+    }
+
+    private func triggerShake(magnitude: CGFloat) {
+        let amp = max(4, min(20, magnitude))
+        let offsets: [CGFloat] = [amp, -amp, amp * 0.65, -amp * 0.65, amp * 0.3, 0.0]
+        Task {
+            for offset in offsets {
+                withAnimation(.linear(duration: 0.045)) {
+                    shakeOffset = offset
+                }
+                try? await Task.sleep(nanoseconds: 45_000_000)
+            }
+        }
+    }
+}
+
+struct VNPlayerContainerView: View {
+    let game: VNGame
+    @ObservedObject var store: GameLibraryStore
+    let onExit: () -> Void
+
+    var body: some View {
+        if let rootURL = store.resolveGameRootURL(for: game) {
+            if game.engine == .webVN {
+                WebVNPlayerScreen(game: game, gameRoot: rootURL, store: store, onExit: onExit)
+            } else {
+                NativeVNPlayerView(game: game, gameRoot: rootURL, store: store, onExit: onExit)
+            }
+        } else {
+            ZStack {
+                Color.black.ignoresSafeArea()
+                VStack(spacing: 16) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.largeTitle)
+                        .foregroundStyle(.yellow)
+                    Text("找不到游戏目录")
+                        .font(.headline)
+                        .foregroundStyle(.white)
+                    Button("返回游戏库", action: onExit)
+                        .buttonStyle(.borderedProminent)
+                }
+            }
+        }
+    }
+}
+
+private struct WebVNPlayerScreen: View {
+    let game: VNGame
+    let gameRoot: URL
+    @ObservedObject var store: GameLibraryStore
+    let onExit: () -> Void
+
+    @State private var sessionStart = Date()
+
+    var body: some View {
+        ZStack(alignment: .topTrailing) {
+            Color.black.ignoresSafeArea()
+            WebVNContainerView(gameRoot: gameRoot)
+                .ignoresSafeArea()
+
+            HStack(spacing: 8) {
+                Button {
+                    AppDelegate.applyOrientation(
+                        AppDelegate.orientationLock == .landscape ? .portrait : .landscape
+                    )
+                } label: {
+                    Image(systemName: "rotate.right")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(9)
+                        .background(.black.opacity(0.6), in: Circle())
+                }
+
+                Button {
+                    store.recordPlaySession(gameID: game.id, durationSeconds: Date().timeIntervalSince(sessionStart))
+                    AppDelegate.resetToFlexibleOrientation()
+                    onExit()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.footnote.weight(.bold))
+                        .foregroundStyle(.white)
+                        .padding(9)
+                        .background(.black.opacity(0.6), in: Circle())
+                }
+            }
+            .padding(14)
+        }
+        .statusBarHidden(true)
+        .onAppear {
+            sessionStart = Date()
+            UIApplication.shared.isIdleTimerDisabled = store.settings.keepScreenAwake
+            AppDelegate.applyOrientation(store.settings.playerOrientation)
+        }
+        .onDisappear {
+            UIApplication.shared.isIdleTimerDisabled = false
+            AppDelegate.resetToFlexibleOrientation()
+        }
+    }
+}
+
+private struct NativeVNPlayerView: View {
+    @StateObject private var vm: VNPlayerViewModel
+    @ObservedObject var store: GameLibraryStore
+    let onExit: () -> Void
+
+    @State private var showBacklog = false
+    @State private var saveLoadMode: SaveLoadMode?
+    @State private var showExitConfirm = false
+    @State private var currentOrientation: VNOrientationPreference
+
+    init(game: VNGame, gameRoot: URL, store: GameLibraryStore, onExit: @escaping () -> Void) {
+        _vm = StateObject(wrappedValue: VNPlayerViewModel(game: game, gameRoot: gameRoot))
+        self.store = store
+        self.onExit = onExit
+        _currentOrientation = State(initialValue: store.settings.playerOrientation)
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack {
+                Color.black.ignoresSafeArea()
+
+                // Visual novel stage canvas
+                stageCanvas(containerSize: geo.size)
+                    .offset(x: vm.shakeOffset)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        vm.handleTap(settings: store.settings)
+                    }
+
+                // Choice overlay
+                if vm.sceneState.isWaitingForChoice && !vm.sceneState.choices.isEmpty {
+                    choicesOverlay
+                }
+
+                // Dialogue box + control bar
+                if !vm.isUIHidden {
+                    VStack(spacing: 0) {
+                        topHeaderBar
+                        Spacer()
+                        if vm.sceneState.isDialogueVisible && (!vm.sceneState.fullDialogueText.isEmpty || !vm.sceneState.speakerName.isEmpty) {
+                            dialogueBox(width: geo.size.width)
+                        }
+                        if store.settings.showControlBar {
+                            VirtualControlBar(
+                                isAutoPlaying: vm.isAutoPlaying,
+                                isSkipping: vm.isSkipping,
+                                onToggleAuto: { vm.toggleAutoPlay(settings: store.settings) },
+                                onToggleSkip: { vm.toggleSkip(settings: store.settings) },
+                                onHideUI: { vm.isUIHidden = true },
+                                onOpenBacklog: { showBacklog = true },
+                                onQuickSave: { vm.saveToSlot(0, store: store) },
+                                onQuickLoad: { vm.quickLoad(store: store) },
+                                onOpenSave: { saveLoadMode = .save },
+                                onOpenLoad: { saveLoadMode = .load },
+                                onRotate: toggleOrientation,
+                                onExit: { showExitConfirm = true }
+                            )
+                            .padding(.bottom, max(6, geo.safeAreaInsets.bottom))
+                        }
+                    }
+                    .padding(.horizontal, max(12, geo.safeAreaInsets.leading))
+                }
+
+                // Status / End banner
+                if vm.sceneState.isEnded {
+                    endOverlay
+                }
+
+                // Toast notification
+                if let toast = vm.toastMessage {
+                    VStack {
+                        Text(toast)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(.black.opacity(0.75), in: Capsule())
+                            .padding(.top, 52)
+                        Spacer()
+                    }
+                    .transition(.opacity)
+                }
+
+                // Error overlay
+                if let error = vm.errorMessage {
+                    errorOverlay(message: error)
+                }
+            }
+        }
+        .statusBarHidden(true)
+        .onAppear {
+            UIApplication.shared.isIdleTimerDisabled = store.settings.keepScreenAwake
+            AppDelegate.applyOrientation(currentOrientation)
+            vm.launch(settings: store.settings)
+        }
+        .onDisappear {
+            UIApplication.shared.isIdleTimerDisabled = false
+            _ = vm.shutdown(store: store)
+            AppDelegate.resetToFlexibleOrientation()
+        }
+        .sheet(isPresented: $showBacklog) {
+            BacklogSheet(entries: vm.sceneState.backlog) { voiceFile in
+                vm.replayVoice(voiceFile)
+            }
+        }
+        .sheet(item: $saveLoadMode) { mode in
+            SaveLoadSheet(
+                mode: mode,
+                gameID: vm.game.id,
+                store: store,
+                onSave: { slotIndex in
+                    vm.saveToSlot(slotIndex, store: store)
+                    saveLoadMode = nil
+                },
+                onLoad: { slot in
+                    vm.loadFromSlot(slot)
+                    saveLoadMode = nil
+                }
+            )
+        }
+        .confirmationDialog("确定返回游戏库吗？", isPresented: $showExitConfirm, titleVisibility: .visible) {
+            Button("快速存档并退出") {
+                vm.saveToSlot(0, store: store)
+                onExit()
+            }
+            Button("直接退出", role: .destructive) {
+                onExit()
+            }
+            Button("取消", role: .cancel) {}
+        }
+    }
+
+    private func stageCanvas(containerSize: CGSize) -> some View {
+        let aspect = max(0.5, vm.sceneState.virtualWidth / max(1, vm.sceneState.virtualHeight))
+        let fittedWidth = min(containerSize.width, containerSize.height * aspect)
+        let fittedHeight = fittedWidth / aspect
+        let scaleX = fittedWidth / max(1, vm.sceneState.virtualWidth)
+        let scaleY = fittedHeight / max(1, vm.sceneState.virtualHeight)
+
+        return ZStack {
+            Color(hex: vm.sceneState.backgroundColorHex)
+
+            if let bg = vm.sceneState.backgroundImage {
+                Image(uiImage: bg)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .frame(width: fittedWidth, height: fittedHeight)
+                    .clipped()
+                    .id(vm.sceneState.backgroundPath)
+                    .transition(.opacity)
+            }
+
+            ForEach(vm.sceneState.sprites) { sprite in
+                if sprite.visible, let img = sprite.image {
+                    spriteView(sprite: sprite, image: img, canvasSize: CGSize(width: fittedWidth, height: fittedHeight), scaleX: scaleX, scaleY: scaleY)
+                }
+            }
+
+            if vm.sceneState.isWaitingForButton {
+                ForEach(vm.sceneState.hotspots) { btn in
+                    Button {
+                        vm.triggerHotspot(btn)
+                    } label: {
+                        RoundedRectangle(cornerRadius: 8)
+                            .stroke(LuminaTheme.accent.opacity(0.65), lineWidth: 1.5)
+                            .background(LuminaTheme.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+                            .frame(width: btn.rect.width * scaleX, height: btn.rect.height * scaleY)
+                    }
+                    .position(
+                        x: (btn.rect.midX) * scaleX,
+                        y: (btn.rect.midY) * scaleY
+                    )
+                }
+            }
+        }
+        .frame(width: fittedWidth, height: fittedHeight)
+        .clipped()
+        .saturation(vm.sceneState.monochromeTintHex != nil ? 0 : 1)
+        .colorInvertIf(vm.sceneState.isInvertedColors)
+        .animation(.easeInOut(duration: vm.sceneState.transitionDuration), value: vm.sceneState.transitionToken)
+    }
+
+    @ViewBuilder
+    private func spriteView(
+        sprite: VNSpriteLayer,
+        image: UIImage,
+        canvasSize: CGSize,
+        scaleX: CGFloat,
+        scaleY: CGFloat
+    ) -> some View {
+        let baseView = Image(uiImage: image)
+            .resizable()
+            .aspectRatio(contentMode: .fit)
+            .opacity(sprite.opacity)
+
+        if sprite.alignment == .custom {
+            let w = image.size.width * scaleX
+            let h = image.size.height * scaleY
+            baseView
+                .frame(width: w, height: h)
+                .position(x: sprite.x * scaleX + w / 2, y: sprite.y * scaleY + h / 2)
+                .onTapGesture {
+                    if sprite.buttonID != nil {
+                        vm.triggerSpriteButton(sprite)
+                    } else {
+                        vm.handleTap(settings: store.settings)
+                    }
+                }
+        } else {
+            let xRatio: CGFloat = {
+                switch sprite.alignment {
+                case .left: return 0.24
+                case .right: return 0.76
+                default: return 0.50
+                }
+            }()
+            baseView
+                .frame(maxHeight: canvasSize.height * 0.90)
+                .position(x: canvasSize.width * xRatio, y: canvasSize.height * 0.54)
+        }
+    }
+
+    private var topHeaderBar: some View {
+        HStack(spacing: 10) {
+            if !vm.sceneState.chapterTitle.isEmpty {
+                Text(vm.sceneState.chapterTitle)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.white.opacity(0.85))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(.black.opacity(0.45), in: Capsule())
+            }
+
+            if vm.isAutoPlaying {
+                statusPill(text: "AUTO", color: LuminaTheme.accent)
+            }
+            if vm.isSkipping {
+                statusPill(text: "SKIP", color: .orange)
+            }
+
+            Spacer()
+
+            Button {
+                showExitConfirm = true
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.white)
+                    .padding(8)
+                    .background(.black.opacity(0.48), in: Circle())
+            }
+        }
+        .padding(.top, 10)
+    }
+
+    private func statusPill(text: String, color: Color) -> some View {
+        Text(text)
+            .font(.caption2.weight(.bold))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(color.opacity(0.85), in: Capsule())
+    }
+
+    private func dialogueBox(width: CGFloat) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if !vm.sceneState.speakerName.isEmpty {
+                Text(vm.sceneState.speakerName)
+                    .font(.system(size: CGFloat(store.settings.fontSize) * 0.92, weight: .bold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 5)
+                    .background(LuminaTheme.accent.opacity(0.92), in: Capsule())
+            }
+
+            ZStack(alignment: .bottomTrailing) {
+                Text(vm.displayedDialogueText)
+                    .font(.system(size: CGFloat(store.settings.fontSize), weight: .regular))
+                    .foregroundStyle(.white)
+                    .lineSpacing(5)
+                    .frame(maxWidth: .infinity, minHeight: 74, alignment: .topLeading)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 14)
+
+                if vm.sceneState.isWaitingForClick && vm.isLineFullyRevealed {
+                    Image(systemName: "chevron.down.circle.fill")
+                        .font(.callout)
+                        .foregroundStyle(LuminaTheme.accent)
+                        .padding(10)
+                }
+            }
+            .background(
+                RoundedRectangle(cornerRadius: 16)
+                    .fill(Color(red: 0.06, green: 0.07, blue: 0.12).opacity(store.settings.dialogueOpacity))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 16)
+                    .stroke(Color.white.opacity(0.16), lineWidth: 1)
+            )
+        }
+        .frame(maxWidth: min(width - 24, 920))
+        .padding(.bottom, 8)
+    }
+
+    private var choicesOverlay: some View {
+        VStack(spacing: 12) {
+            ForEach(vm.sceneState.choices) { option in
+                Button {
+                    vm.selectChoice(option)
+                } label: {
+                    Text(option.text)
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: 420)
+                        .padding(.horizontal, 22)
+                        .padding(.vertical, 14)
+                        .background(
+                            RoundedRectangle(cornerRadius: 14)
+                                .fill(Color(red: 0.09, green: 0.11, blue: 0.18).opacity(0.92))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14)
+                                .stroke(LuminaTheme.accent.opacity(0.75), lineWidth: 1.5)
+                        )
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(24)
+    }
+
+    private var endOverlay: some View {
+        VStack(spacing: 14) {
+            Text(vm.sceneState.statusMessage ?? "剧本已结束")
+                .font(.headline)
+                .foregroundStyle(.white)
+            HStack(spacing: 12) {
+                Button("重新开始") {
+                    vm.launch(settings: store.settings)
+                }
+                .buttonStyle(.bordered)
+                .tint(.white)
+
+                Button("返回游戏库") {
+                    onExit()
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(LuminaTheme.accent)
+            }
+        }
+        .padding(22)
+        .background(.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 18))
+    }
+
+    private func errorOverlay(message: String) -> some View {
+        VStack(spacing: 14) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.largeTitle)
+                .foregroundStyle(.orange)
+            Text("启动失败")
+                .font(.headline)
+                .foregroundStyle(.white)
+            Text(message)
+                .font(.footnote)
+                .foregroundStyle(.white.opacity(0.85))
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 360)
+            Button("返回游戏库", action: onExit)
+                .buttonStyle(.borderedProminent)
+                .tint(LuminaTheme.accent)
+        }
+        .padding(24)
+        .background(LuminaTheme.surface, in: RoundedRectangle(cornerRadius: 18))
+    }
+
+    private func toggleOrientation() {
+        currentOrientation = (currentOrientation == .landscape) ? .portrait : .landscape
+        AppDelegate.applyOrientation(currentOrientation)
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func colorInvertIf(_ condition: Bool) -> some View {
+        if condition {
+            self.colorInvert()
+        } else {
+            self
+        }
+    }
+}

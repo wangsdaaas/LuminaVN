@@ -1,0 +1,42 @@
+import Foundation
+
+enum VNOrientationPreference: String, Codable, CaseIterable, Identifiable {
+    case landscape = "landscape"
+    case auto = "auto"
+    case portrait = "portrait"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .landscape: return "锁定横屏（推荐）"
+        case .auto: return "跟随系统旋转"
+        case .portrait: return "锁定竖屏"
+        }
+    }
+}
+
+struct VNSettings: Codable, Equatable {
+    /// Characters per second for typewriter effect (120+ means instant)
+    var textSpeedCPS: Double = 45.0
+    /// Delay in seconds before auto-advancing after line finishes
+    var autoPlayDelay: Double = 2.0
+    /// Master BGM volume (0.0 ... 1.0)
+    var bgmVolume: Double = 0.85
+    /// Sound effects & voice volume (0.0 ... 1.0)
+    var seVolume: Double = 0.90
+    /// Dialogue box background opacity (0.25 ... 0.95)
+    var dialogueOpacity: Double = 0.78
+    /// Dialogue font size in points
+    var fontSize: Double = 18.0
+    /// Default text encoding fallback
+    var defaultEncoding: VNTextEncodingOption = .auto
+    /// Preferred screen orientation during gameplay
+    var playerOrientation: VNOrientationPreference = .landscape
+    /// Keep screen awake while playing
+    var keepScreenAwake: Bool = true
+    /// Show virtual shortcut controls overlay
+    var showControlBar: Bool = true
+
+    static let `default` = VNSettings()
+}

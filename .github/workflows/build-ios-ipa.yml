@@ -1,0 +1,74 @@
+name: Build iOS Unsigned IPA
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+    inputs:
+      bundle_id:
+        description: "可选：自定义 Bundle ID（留空使用默认 com.luminavn.player）"
+        required: false
+        default: "com.luminavn.player"
+
+jobs:
+  build-ios-ipa:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Select Latest Xcode
+        run: |
+          XCODE_APP=$(ls -d /Applications/Xcode*.app | sort -V | tail -n 1)
+          echo "Using Xcode: $XCODE_APP"
+          sudo xcode-select -s "$XCODE_APP/Contents/Developer"
+          xcodebuild -version
+
+      - name: Fetch stb_vorbis (OGG Vorbis Decoder)
+        run: |
+          mkdir -p LuminaVN/Core/Decoders/ThirdParty
+          curl -fsSL https://raw.githubusercontent.com/nothings/stb/master/stb_vorbis.c \
+            -o LuminaVN/Core/Decoders/ThirdParty/stb_vorbis.c || echo "Warning: stb_vorbis fetch skipped; continuing in fallback mode"
+
+      - name: Apply Custom Bundle ID (if provided)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.bundle_id != '' }}
+        env:
+          CUSTOM_BUNDLE_ID: ${{ inputs.bundle_id }}
+        run: |
+          sed -i '' "s/PRODUCT_BUNDLE_IDENTIFIER: .*/PRODUCT_BUNDLE_IDENTIFIER: ${CUSTOM_BUNDLE_ID}/" project.yml
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode Project
+        run: xcodegen generate
+
+      - name: Build & Archive (Unsigned iOS ARM64)
+        run: |
+          xcodebuild archive \
+            -project LuminaVN.xcodeproj \
+            -scheme LuminaVN \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -archivePath build/LuminaVN.xcarchive \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES
+
+      - name: Package Unsigned IPA
+        run: |
+          mkdir -p build/Payload
+          cp -R build/LuminaVN.xcarchive/Products/Applications/LuminaVN.app build/Payload/
+          cd build
+          zip -qry LuminaVN-1.0.0-ios-unsigned.ipa Payload
+          ls -lh LuminaVN-1.0.0-ios-unsigned.ipa
+
+      - name: Upload Unsigned IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LuminaVN-1.0.0-ios-unsigned-ipa
+          path: build/LuminaVN-1.0.0-ios-unsigned.ipa
+          retention-days: 30

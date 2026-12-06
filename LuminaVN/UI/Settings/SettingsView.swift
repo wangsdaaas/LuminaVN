@@ -1,0 +1,134 @@
+import SwiftUI
+
+struct SettingsView: View {
+    @ObservedObject var store: GameLibraryStore
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("阅读与文字") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("打字机显示速度")
+                            Spacer()
+                            Text(store.settings.textSpeedCPS >= 120 ? "瞬间显示" : "\(Int(store.settings.textSpeedCPS)) 字/秒")
+                                .foregroundStyle(.secondary)
+                        }
+                        Slider(value: $store.settings.textSpeedCPS, in: 15...120, step: 5)
+                    }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("自动播放停留时间")
+                            Spacer()
+                            Text(String(format: "%.1f 秒", store.settings.autoPlayDelay))
+                                .foregroundStyle(.secondary)
+                        }
+                        Slider(value: $store.settings.autoPlayDelay, in: 0.5...5.0, step: 0.5)
+                    }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("对话字体大小")
+                            Spacer()
+                            Text("\(Int(store.settings.fontSize)) pt")
+                                .foregroundStyle(.secondary)
+                        }
+                        Slider(value: $store.settings.fontSize, in: 14...26, step: 1)
+                    }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("文本框透明度")
+                            Spacer()
+                            Text("\(Int(store.settings.dialogueOpacity * 100))%")
+                                .foregroundStyle(.secondary)
+                        }
+                        Slider(value: $store.settings.dialogueOpacity, in: 0.30...0.95, step: 0.05)
+                    }
+                }
+
+                Section("音频") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("背景音乐 (BGM)")
+                            Spacer()
+                            Text("\(Int(store.settings.bgmVolume * 100))%")
+                                .foregroundStyle(.secondary)
+                        }
+                        Slider(value: $store.settings.bgmVolume, in: 0...1, step: 0.05)
+                    }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("音效与语音 (SE / Voice)")
+                            Spacer()
+                            Text("\(Int(store.settings.seVolume * 100))%")
+                                .foregroundStyle(.secondary)
+                        }
+                        Slider(value: $store.settings.seVolume, in: 0...1, step: 0.05)
+                    }
+                }
+
+                Section("显示与兼容性") {
+                    Picker("游玩屏幕方向", selection: $store.settings.playerOrientation) {
+                        ForEach(VNOrientationPreference.allCases) { opt in
+                            Text(opt.displayName).tag(opt)
+                        }
+                    }
+
+                    Picker("默认剧本编码", selection: $store.settings.defaultEncoding) {
+                        ForEach(VNTextEncodingOption.allCases) { enc in
+                            Text(enc.displayName).tag(enc)
+                        }
+                    }
+
+                    Toggle("游玩时保持屏幕常亮", isOn: $store.settings.keepScreenAwake)
+                    Toggle("显示底部快捷控制栏", isOn: $store.settings.showControlBar)
+                }
+
+                Section("导入游戏指引") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("方法一：点击游戏库右上角 + 直接选择 .zip 压缩包或游戏文件夹（内置自动修复中日文 ZIP 文件名乱码）。")
+                        Text("方法二：打开 iOS 系统「文件」App → 我的 iPhone → LuminaVN → Games，将解压好的游戏文件夹复制进去后回到游戏库下拉刷新。")
+                    }
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 4)
+
+                    Button("恢复内置演示视觉小说") {
+                        store.restoreBuiltinDemo()
+                    }
+                }
+
+                Section("引擎内核状态") {
+                    HStack {
+                        Text("KiriKiri / KAG3 + XP3 + TLG5/6")
+                        Spacer()
+                        Text("内置就绪").foregroundStyle(.green)
+                    }
+                    HStack {
+                        Text("ONScripter + NSA/SAR + SPB/LZSS")
+                        Spacer()
+                        Text("内置就绪").foregroundStyle(.green)
+                    }
+                    HStack {
+                        Text("HTML5 / TyranoScript (WKWebView)")
+                        Spacer()
+                        Text("内置就绪").foregroundStyle(.green)
+                    }
+                    HStack {
+                        Text("OGG Vorbis 音频解码")
+                        Spacer()
+                        Text(lumina_ogg_decoder_available() ? "已启用 (stb_vorbis)" : "基础模式")
+                            .foregroundStyle(lumina_ogg_decoder_available() ? .green : .orange)
+                    }
+                }
+            }
+            .navigationTitle("设置")
+            .onChange(of: store.settings) { _ in
+                store.saveSettings()
+            }
+        }
+    }
+}

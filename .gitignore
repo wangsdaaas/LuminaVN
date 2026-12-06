@@ -1,0 +1,8 @@
+.DS_Store
+build/
+DerivedData/
+*.xcodeproj/
+*.xcworkspace/
+*.ipa
+*.xcarchive
+LuminaVN/Core/Decoders/ThirdParty/stb_vorbis.c
