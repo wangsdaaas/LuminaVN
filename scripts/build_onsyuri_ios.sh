@@ -171,6 +171,18 @@ CXX="$(xcrun --sdk iphoneos --find clang++)"
 AR="$(xcrun --sdk iphoneos --find ar)"
 LUA_CFLAGS=(-arch arm64 -isysroot "${SDK_PATH}" -miphoneos-version-min="${IOS_MIN}" -O2 -DLUA_USE_IOS)
 
+# Patch Lua loslib.c os_execute cleanly for iOS (system() is unavailable on iOS)
+python3 - "${WORK_DIR}/src/lua/loslib.c" <<'PYEOF'
+import sys
+p = sys.argv[1]
+txt = open(p, encoding='utf-8').read()
+if '/* lumina_ios_patch */' not in txt:
+    txt = txt.replace('l_system(cmd)', '(-1 /* lumina_ios_patch */)')
+    txt = txt.replace('system(cmd)', '(-1 /* lumina_ios_patch */)')
+    open(p, 'w', encoding='utf-8').write(txt)
+    print("Patched Lua loslib.c for iOS.")
+PYEOF
+
 LUA_OBJS=()
 for cfile in "${WORK_DIR}/src/lua"/*.c; do
   base="$(basename "${cfile}")"
@@ -178,11 +190,7 @@ for cfile in "${WORK_DIR}/src/lua"/*.c; do
     lua.c|luac.c|onelua.c|ltests.c) continue ;;
   esac
   obj="${WORK_DIR}/build/lua/${base%.c}.o"
-  if [ "${base}" = "loslib.c" ]; then
-    "${CC}" "${LUA_CFLAGS[@]}" -D'system(x)=(-1)' -c "${cfile}" -o "${obj}"
-  else
-    "${CC}" "${LUA_CFLAGS[@]}" -c "${cfile}" -o "${obj}"
-  fi
+  "${CC}" "${LUA_CFLAGS[@]}" -c "${cfile}" -o "${obj}"
   LUA_OBJS+=("${obj}")
 done
 "${AR}" rcs "${OUT_LIB}/liblua.a" "${LUA_OBJS[@]}"
