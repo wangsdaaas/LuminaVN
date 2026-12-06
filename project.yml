@@ -11,8 +11,8 @@ settings:
     SWIFT_VERSION: "5.0"
     IPHONEOS_DEPLOYMENT_TARGET: "16.0"
     TARGETED_DEVICE_FAMILY: "1,2"
-    MARKETING_VERSION: "2.0.1"
-    CURRENT_PROJECT_VERSION: "5"
+    MARKETING_VERSION: "2.0.2"
+    CURRENT_PROJECT_VERSION: "6"
     ENABLE_USER_SCRIPT_SANDBOXING: NO
     CLANG_ENABLE_MODULES: YES
 
@@ -58,7 +58,6 @@ targets:
           - "USE_LUA=1"
           - "USE_BUILTIN_LAYER_EFFECTS=1"
           - "ENABLE_1BYTE_CHAR=1"
-          - "USE_PARALLEL=1"
           - "SDL_MAIN_HANDLED=1"
         HEADER_SEARCH_PATHS:
           - "$(inherited)"
@@ -76,6 +75,11 @@ targets:
           - "-lSDL2_ttf"
           - "-lfreetype"
           - "-lSDL2_mixer"
+          - "-lvorbisfile"
+          - "-lvorbis"
+          - "-lopusfile"
+          - "-lopus"
+          - "-logg"
           - "-lSDL2"
           - "-llua"
           - "-lz"

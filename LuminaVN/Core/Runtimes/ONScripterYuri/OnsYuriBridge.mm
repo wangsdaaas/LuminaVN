@@ -1,4 +1,5 @@
 #import "OnsYuriBridge.h"
+#import <AVFoundation/AVFoundation.h>
 #import <UIKit/UIKit.h>
 #include <unistd.h>
 #include <limits.h>
@@ -182,6 +183,21 @@ static LuminaOnsRunner *gActiveRunner = nil;
     g_lumina_last_error.clear();
 
     SDL_SetMainReady();
+    // Configure AVAudioSession for exclusive Playback BEFORE SDL2 opens CoreAudio
+    // so BGM/voices play loudly even when the iPhone hardware Silent/Mute switch is on.
+    @try {
+        AVAudioSession *audioSession = [AVAudioSession sharedInstance];
+        NSError *audioErr = nil;
+        [audioSession setCategory:AVAudioSessionCategoryPlayback
+                             mode:AVAudioSessionModeDefault
+                          options:0
+                            error:&audioErr];
+        [audioSession setActive:YES error:&audioErr];
+    } @catch (NSException *ex) {
+        (void)ex;
+    }
+
+    SDL_SetHint(SDL_HINT_AUDIO_CATEGORY, "AVAudioSessionCategoryPlayback");
     // Keep SDL2 from synthesizing fake mouse clicks from raw UITouch events;
     // Direct Touch mode uses SDL_FINGER*, Virtual Mouse mode injects SDL_MOUSE* directly.
     SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
@@ -399,6 +415,38 @@ static LuminaOnsRunner *gActiveRunner = nil;
     SDL_PushEvent(&ev);
 }
 
++ (NSString *)liveDiagnosticsSummary {
+    NSMutableString *out = [NSMutableString string];
+    NSString *ver = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"?";
+    NSString *bld = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleVersion"] ?: @"?";
+    [out appendFormat:@"LuminaVN v%@ (Build %@)\n", ver, bld];
+
+    AVAudioSession *session = [AVAudioSession sharedInstance];
+    NSMutableArray<NSString *> *outputs = [NSMutableArray array];
+    for (AVAudioSessionPortDescription *p in session.currentRoute.outputs) {
+        [outputs addObject:p.portType ?: @"unknown"];
+    }
+    [out appendFormat:@"iOS音频会话: %@ | 采样率=%.0fHz | 音量=%.0f%% | 输出=%@\n",
+     session.category ?: @"?",
+     session.sampleRate,
+     session.outputVolume * 100.0f,
+     outputs.count > 0 ? [outputs componentsJoinedByString:@","] : @"无"];
+
+    ONScripter *active = gActiveOns.load();
+    if (active != nullptr && [NSThread isMainThread]) {
+        char buf[1536];
+        buf[0] = '\0';
+        active->luminaGetDiagnostics(buf, (int)sizeof(buf));
+        if (buf[0] != '\0') {
+            [out appendFormat:@"%s\n", buf];
+        }
+    }
+
+    NSString *lastErr = luminaTrimmedLastError();
+    [out appendFormat:@"最近引擎日志:\n%@", lastErr.length > 0 ? lastErr : @"(无错误日志)"];
+    return out;
+}
+
 @end
 
 #else
@@ -426,6 +474,7 @@ static LuminaOnsRunner *gActiveRunner = nil;
 + (void)injectKeySym:(int)sdlKeySym down:(BOOL)down {}
 + (void)toggleStretchFullscreen {}
 + (void)requestQuit {}
++ (NSString *)liveDiagnosticsSummary { return @"原生内核未启用"; }
 
 @end
 

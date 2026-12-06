@@ -123,8 +123,14 @@ struct SettingsView: View {
                     HStack {
                         Text("OGG Vorbis 音频解码")
                         Spacer()
-                        Text(lumina_ogg_decoder_available() ? "已启用 (stb_vorbis)" : "基础模式")
+                        Text(lumina_ogg_decoder_available() ? "已启用 (libvorbis + Opus)" : "基础模式")
                             .foregroundStyle(lumina_ogg_decoder_available() ? .green : .orange)
+                    }
+                    HStack {
+                        Text("应用版本")
+                        Spacer()
+                        Text(Self.appVersionLabel)
+                            .foregroundStyle(.secondary)
                     }
                 }
             }
@@ -133,5 +139,11 @@ struct SettingsView: View {
                 store.saveSettings()
             }
         }
+    }
+
+    private static var appVersionLabel: String {
+        let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.0.2"
+        let bld = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "6"
+        return "v\(ver) (Build \(bld))"
     }
 }

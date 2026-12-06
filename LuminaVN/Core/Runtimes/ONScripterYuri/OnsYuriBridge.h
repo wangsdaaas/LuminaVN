@@ -42,6 +42,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// Requests a clean exit back to the SwiftUI library without terminating the iOS app.
 + (void)requestQuit;
 
+/// Returns a live audio/rendering diagnostic summary for the running OnscripterYuri session.
++ (NSString *)liveDiagnosticsSummary;
+
 @end
 
 NS_ASSUME_NONNULL_END

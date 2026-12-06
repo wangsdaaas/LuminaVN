@@ -88,6 +88,26 @@ if 'activeScene' not in txt:
     print("Patched SDL_uikitwindow.m for UIWindowScene.")
 PYEOF
 
+# Patch SDL_coreaudio.m so explicit AVAudioSessionCategoryPlayback does not force DuckOthers
+python3 - "${WORK_DIR}/src/SDL/src/audio/coreaudio/SDL_coreaudio.m" <<'PYEOF'
+import sys
+p = sys.argv[1]
+txt = open(p, encoding='utf-8').read()
+old_duck = '''        if (category == AVAudioSessionCategoryPlayback ||
+            category == AVAudioSessionCategoryPlayAndRecord) {
+            options |= AVAudioSessionCategoryOptionDuckOthers;
+        }'''
+new_duck = '''        if ((category == AVAudioSessionCategoryPlayback && (options & AVAudioSessionCategoryOptionMixWithOthers)) ||
+            category == AVAudioSessionCategoryPlayAndRecord) {
+            options |= AVAudioSessionCategoryOptionDuckOthers;
+        }'''
+if 'options & AVAudioSessionCategoryOptionMixWithOthers' not in txt:
+    assert old_duck in txt, f"DuckOthers block not found in {p}"
+    txt = txt.replace(old_duck, new_duck, 1)
+    open(p, 'w', encoding='utf-8').write(txt)
+    print("Patched SDL_coreaudio.m for clean exclusive AVAudioSessionCategoryPlayback.")
+PYEOF
+
 echo "==> Building SDL2..."
 cmake -S "${WORK_DIR}/src/SDL" -B "${WORK_DIR}/build/sdl2" \
   "${COMMON_CMAKE_ARGS[@]}" \
@@ -98,15 +118,15 @@ cmake -S "${WORK_DIR}/src/SDL" -B "${WORK_DIR}/build/sdl2" \
 cmake --build "${WORK_DIR}/build/sdl2" -j"${JOBS}"
 cmake --install "${WORK_DIR}/build/sdl2"
 
-# 2. SDL2_image (Apple ImageIO backend -> PNG/JPG/BMP/GIF/WebP natively)
+# 2. SDL2_image (bit-exact stb_image for PNG/JPG + common BMP/GIF/TGA, avoiding ImageIO premultiplied-alpha/ColorSync bugs)
 clone_if_needed "https://github.com/libsdl-org/SDL_image.git" "release-2.8.8" "${WORK_DIR}/src/SDL_image"
 
-echo "==> Building SDL2_image..."
+echo "==> Building SDL2_image (stb_image backend)..."
 cmake -S "${WORK_DIR}/src/SDL_image" -B "${WORK_DIR}/build/sdl2_image" \
   "${COMMON_CMAKE_ARGS[@]}" \
   -DSDL2_DIR="${OUT_LIB}/cmake/SDL2" \
-  -DSDL2IMAGE_BACKEND_IMAGEIO=ON \
-  -DSDL2IMAGE_BACKEND_STB=OFF \
+  -DSDL2IMAGE_BACKEND_IMAGEIO=OFF \
+  -DSDL2IMAGE_BACKEND_STB=ON \
   -DSDL2IMAGE_DEPS_SHARED=OFF \
   -DSDL2IMAGE_AVIF=OFF \
   -DSDL2IMAGE_JXL=OFF \
@@ -137,29 +157,42 @@ cmake --install "${WORK_DIR}/build/sdl2_ttf"
 # Ensure vendored libfreetype.a is copied into OUT_LIB if install did not place it there
 find "${WORK_DIR}/build/sdl2_ttf" -name "libfreetype*.a" -exec cp -f {} "${OUT_LIB}/libfreetype.a" \;
 
-# 4. SDL2_mixer (built-in stb_vorbis + dr_mp3 + WAV)
+# 4. SDL2_mixer (full vendored libogg + libvorbis/vorbisfile + libopus/opusfile + minimp3 + dr_flac + WAV)
 clone_if_needed "https://github.com/libsdl-org/SDL_mixer.git" "release-2.8.1" "${WORK_DIR}/src/SDL_mixer"
+git -C "${WORK_DIR}/src/SDL_mixer" submodule update --init --depth 1 external/ogg external/vorbis external/opus external/opusfile
 
-echo "==> Building SDL2_mixer..."
+echo "==> Building SDL2_mixer (libvorbis + libopus + minimp3 + dr_flac + WAV)..."
 cmake -S "${WORK_DIR}/src/SDL_mixer" -B "${WORK_DIR}/build/sdl2_mixer" \
   "${COMMON_CMAKE_ARGS[@]}" \
   -DSDL2_DIR="${OUT_LIB}/cmake/SDL2" \
-  -DSDL2MIXER_VENDORED=OFF \
+  -DSDL2MIXER_VENDORED=ON \
   -DSDL2MIXER_DEPS_SHARED=OFF \
-  -DSDL2MIXER_VORBIS=STB \
+  -DSDL2MIXER_VORBIS=VORBISFILE \
+  -DSDL2MIXER_OPUS=ON \
   -DSDL2MIXER_MP3=ON \
-  -DSDL2MIXER_MP3_DRMP3=ON \
+  -DSDL2MIXER_MP3_MINIMP3=ON \
   -DSDL2MIXER_MP3_MPG123=OFF \
-  -DSDL2MIXER_FLAC=OFF \
+  -DSDL2MIXER_FLAC=ON \
+  -DSDL2MIXER_FLAC_DRFLAC=ON \
+  -DSDL2MIXER_FLAC_LIBFLAC=OFF \
+  -DSDL2MIXER_WAVE=ON \
   -DSDL2MIXER_MOD=OFF \
   -DSDL2MIXER_MIDI=OFF \
-  -DSDL2MIXER_OPUS=OFF \
   -DSDL2MIXER_WAVPACK=OFF \
   -DSDL2MIXER_GME=OFF \
   -DSDL2MIXER_SAMPLES=OFF \
-  -DSDL2MIXER_CMD=OFF
+  -DSDL2MIXER_CMD=OFF \
+  -DOPUS_DISABLE_INTRINSICS=ON \
+  -DOPUS_BUILD_TESTING=OFF \
+  -DOPUS_BUILD_PROGRAMS=OFF \
+  -DOPUS_BUILD_FRAMEWORK=OFF \
+  -DOPUS_INSTALL_PKG_CONFIG_MODULE=OFF \
+  -DOPUS_INSTALL_CMAKE_CONFIG_MODULE=OFF \
+  -DBUILD_FRAMEWORK=OFF
 cmake --build "${WORK_DIR}/build/sdl2_mixer" -j"${JOBS}"
 cmake --install "${WORK_DIR}/build/sdl2_mixer"
+# Ensure all vendored codec static libraries are present in OUT_LIB
+find "${WORK_DIR}/build/sdl2_mixer" -name "lib*.a" -exec cp -f {} "${OUT_LIB}/" \;
 
 # 5. Lua 5.4.7 static library
 clone_if_needed "https://github.com/lua/lua.git" "v5.4.7" "${WORK_DIR}/src/lua"
@@ -432,26 +465,93 @@ if 'SDL_WINDOWEVENT_SIZE_CHANGED' not in ev:
 
 open(ev_path, 'w', encoding='utf-8').write(ev)
 
-# 1b. Fix upstream OnscripterYuri typo in playAVI() where loop_flag is undeclared on iOS
+# 1b. Fix upstream OnscripterYuri playAVI() iOS loop_flag typo + improve music volume/hook & audio logging
 snd_path = os.path.join(src_dir, 'ONScripter_sound.cpp')
-snd = open(snd_path, encoding='utf-8', errors='replace').read()
+snd = open(snd_path, encoding='utf-8', errors='replace').read().replace('\r\n', '\n')
 avi_idx = snd.find('ONScripter::playAVI(')
 if avi_idx != -1:
     head = snd[:avi_idx]
     tail = snd[avi_idx:].replace('playVideoIOS(absolute_filename, click_flag, loop_flag);', 'playVideoIOS(absolute_filename, click_flag, false);', 1)
-    open(snd_path, 'w', encoding='utf-8').write(head + tail)
+    snd = head + tail
     print("Patched ONScripter_sound.cpp playAVI iOS loop_flag typo.")
 
-# 2. Ensure ONScripter::quit() is idempotent, clears font cache, destroys SDL_Window cleanly, and expose public Lumina helpers
+old_mus_block = '''        Mix_VolumeMusic( music_volume );
+        if ( music_info && Mix_PlayMusic( music_info, (music_play_loop_flag&&music_loopback_offset==0.0)?-1:0 ) == 0 ){
+            music_buffer = buffer;
+            music_buffer_length = length;
+            return SOUND_MUSIC;
+        }
+        Mix_HookMusicFinished(musicFinishCallback);'''
+new_mus_block = '''        Mix_VolumeMusic( music_volume * MIX_MAX_VOLUME / 100 );
+        Mix_HookMusicFinished(musicFinishCallback);
+        if ( music_info && Mix_PlayMusic( music_info, (music_play_loop_flag&&music_loopback_offset==0.0)?-1:0 ) == 0 ){
+            music_buffer = buffer;
+            music_buffer_length = length;
+            return SOUND_MUSIC;
+        }
+        if (music_info) {
+            utils::printError("Mix_PlayMusic failed \"%s\": %s\\n", filename, Mix_GetError());
+        }'''
+if old_mus_block in snd:
+    snd = snd.replace(old_mus_block, new_mus_block, 1)
+    print("Patched ONScripter_sound.cpp Mix_VolumeMusic & Mix_HookMusicFinished.")
+open(snd_path, 'w', encoding='utf-8').write(snd)
+
+# 1c. Fix rendering layering/alpha bugs in ONScripter_image.cpp and AnimationInfo.cpp
+img_path = os.path.join(src_dir, 'ONScripter_image.cpp')
+img = open(img_path, encoding='utf-8', errors='replace').read().replace('\r\n', '\n')
+old_load_ret = '''    return ret;
+}'''
+new_load_ret = '''    if (ret) SDL_SetSurfaceBlendMode(ret, SDL_BLENDMODE_NONE);
+    return ret;
+}'''
+if 'SDL_SetSurfaceBlendMode(ret, SDL_BLENDMODE_NONE)' not in img:
+    assert old_load_ret in img, "loadImage return marker not found in ONScripter_image.cpp"
+    img = img.replace(old_load_ret, new_load_ret, 1)
+    print("Patched ONScripter_image.cpp loadImage blend mode.")
+
+old_ab_const = '        *dst_buffer = mask_rb | mask_g;'
+new_ab_const = '        *dst_buffer = mask_rb | mask_g | 0xff000000;'
+if old_ab_const in img:
+    img = img.replace(old_ab_const, new_ab_const, 1)
+    print("Patched ONScripter_image.cpp alphaBlendConst32 opaque alpha.")
+
+old_bg_blit = '    SDL_BlitSurface( bg_info.image_surface, &clip, surface, &clip );'
+new_bg_blit = '''    if (bg_info.image_surface) {
+        SDL_SetSurfaceBlendMode(bg_info.image_surface, SDL_BLENDMODE_NONE);
+        SDL_BlitSurface( bg_info.image_surface, &clip, surface, &clip );
+    }'''
+if 'SDL_SetSurfaceBlendMode(bg_info.image_surface' not in img:
+    assert old_bg_blit in img, "bg_info SDL_BlitSurface marker not found in ONScripter_image.cpp"
+    img = img.replace(old_bg_blit, new_bg_blit, 1)
+    print("Patched ONScripter_image.cpp refreshSurface bg_info blend mode.")
+open(img_path, 'w', encoding='utf-8').write(img)
+
+anim_path = os.path.join(src_dir, 'AnimationInfo.cpp')
+anim = open(anim_path, encoding='utf-8', errors='replace').read().replace('\r\n', '\n')
+old_set_img = '''    image_surface = surface; // deleteSurface() should be called beforehand
+    allocImage(surface->w, surface->h, texture_format);'''
+new_set_img = '''    SDL_SetSurfaceBlendMode(surface, SDL_BLENDMODE_NONE);
+    image_surface = surface; // deleteSurface() should be called beforehand
+    allocImage(surface->w, surface->h, texture_format);'''
+if 'SDL_SetSurfaceBlendMode(surface, SDL_BLENDMODE_NONE);' not in anim:
+    assert old_set_img in anim, "setImage marker not found in AnimationInfo.cpp"
+    anim = anim.replace(old_set_img, new_set_img, 1)
+    open(anim_path, 'w', encoding='utf-8').write(anim)
+    print("Patched AnimationInfo.cpp setImage blend mode.")
+
+# 2. Ensure ONScripter::quit() is idempotent, clears font cache, destroys SDL_Window cleanly,
+#    initialize all SDL_mixer codecs, fix non-SIMD shadow alpha + flushDirect rect clipping, and expose Lumina helpers
 ons_h_path = os.path.join(src_dir, 'ONScripter.h')
 ons_h = open(ons_h_path, encoding='utf-8', errors='replace').read()
-if 'luminaGetSDLWindow' not in ons_h:
+if 'luminaGetDiagnostics' not in ons_h:
     target = 'void setFullscreenMode(int mode=0);'
     inject = '''void setFullscreenMode(int mode=0);
     bool lumina_did_quit = false;
     void luminaQuit();
     void luminaGetOutputSize(int *outW, int *outH);
-    SDL_Window *luminaGetSDLWindow();'''
+    SDL_Window *luminaGetSDLWindow();
+    void luminaGetDiagnostics(char *outBuf, int bufSize);'''
     assert target in ons_h, "void setFullscreenMode(int mode=0); not found in ONScripter.h"
     ons_h = ons_h.replace(target, inject, 1)
     open(ons_h_path, 'w', encoding='utf-8').write(ons_h)
@@ -459,7 +559,59 @@ if 'luminaGetSDLWindow' not in ons_h:
 
 ons_cpp_path = os.path.join(src_dir, 'ONScripter.cpp')
 ons_cpp = open(ons_cpp_path, encoding='utf-8', errors='replace').read().replace('\r\n', '\n')
-if 'luminaGetSDLWindow' not in ons_cpp:
+if 'Mix_Init(' not in ons_cpp:
+    old_open_audio = '''void ONScripter::openAudio(int freq)
+{
+    Mix_CloseAudio();'''
+    new_open_audio = '''void ONScripter::openAudio(int freq)
+{
+    Mix_CloseAudio();
+    Mix_Init(MIX_INIT_OGG | MIX_INIT_MP3 | MIX_INIT_OPUS | MIX_INIT_FLAC);'''
+    assert old_open_audio in ons_cpp, "openAudio marker not found in ONScripter.cpp"
+    ons_cpp = ons_cpp.replace(old_open_audio, new_open_audio, 1)
+    print("Patched ONScripter.cpp openAudio to call Mix_Init for OGG/MP3/OPUS/FLAC.")
+
+old_shadow_loop = '''            for ( int j=rect.x ; j<rect.x + rect.w ; j++, buf++ ){
+                *buf = (((*buf & fmt->Rmask) >> fmt->Rshift) * color[0] >> 8) << fmt->Rshift |
+                    (((*buf & fmt->Gmask) >> fmt->Gshift) * color[1] >> 8) << fmt->Gshift |
+                    (((*buf & fmt->Bmask) >> fmt->Bshift) * color[2] >> 8) << fmt->Bshift;
+            }'''
+new_shadow_loop = '''            for ( int j=rect.x ; j<rect.x + rect.w ; j++, buf++ ){
+                *buf = (((*buf & fmt->Rmask) >> fmt->Rshift) * color[0] >> 8) << fmt->Rshift |
+                    (((*buf & fmt->Gmask) >> fmt->Gshift) * color[1] >> 8) << fmt->Gshift |
+                    (((*buf & fmt->Bmask) >> fmt->Bshift) * color[2] >> 8) << fmt->Bshift |
+                    fmt->Amask;
+            }'''
+if old_shadow_loop in ons_cpp:
+    ons_cpp = ons_cpp.replace(old_shadow_loop, new_shadow_loop, 1)
+    print("Patched ONScripter.cpp shadowTextDisplay non-SIMD opaque alpha.")
+
+old_flush_upd = '''    refreshSurface(accumulation_surface, &rect, refresh_mode);
+    SDL_LockSurface(accumulation_surface);
+    int offset = accumulation_surface->pitch * rect.y + rect.x * sizeof(ONSBuf);
+    if (offset >= 0) // need to check for update texture
+    {
+        SDL_UpdateTexture(texture, &rect,
+            (unsigned char*)accumulation_surface->pixels + offset,
+            accumulation_surface->pitch);
+    }'''
+new_flush_upd = '''    SDL_Rect upd_rect = rect;
+    if (AnimationInfo::doClipping(&upd_rect, &screen_rect)) return;
+    refreshSurface(accumulation_surface, &upd_rect, refresh_mode);
+    SDL_LockSurface(accumulation_surface);
+    int offset = accumulation_surface->pitch * upd_rect.y + upd_rect.x * sizeof(ONSBuf);
+    if (offset >= 0)
+    {
+        SDL_UpdateTexture(texture, &upd_rect,
+            (unsigned char*)accumulation_surface->pixels + offset,
+            accumulation_surface->pitch);
+    }'''
+if 'SDL_Rect upd_rect = rect;' not in ons_cpp:
+    assert old_flush_upd in ons_cpp, "flushDirect SDL_UpdateTexture marker not found in ONScripter.cpp"
+    ons_cpp = ons_cpp.replace(old_flush_upd, new_flush_upd, 1)
+    print("Patched ONScripter.cpp flushDirect to clip upd_rect before SDL_UpdateTexture.")
+
+if 'luminaGetDiagnostics' not in ons_cpp:
     old_quit_hdr = 'void ONScripter::quit()\n{'
     new_quit_hdr = 'void ONScripter::quit()\n{\n    if (lumina_did_quit) return;\n    lumina_did_quit = true;\n    FontInfo::clearFontCache();'
     if old_quit_hdr in ons_cpp:
@@ -492,9 +644,42 @@ void ONScripter::luminaGetOutputSize(int *outW, int *outH) {
 SDL_Window *ONScripter::luminaGetSDLWindow() {
     return window;
 }
+
+void ONScripter::luminaGetDiagnostics(char *outBuf, int bufSize) {
+    if (!outBuf || bufSize <= 0) return;
+    int freq = 0, channels = 0;
+    Uint16 fmt = 0;
+    int opened = Mix_QuerySpec(&freq, &fmt, &channels);
+    const char *drv = SDL_GetCurrentAudioDriver();
+    char decs[256];
+    decs[0] = '\\0';
+    int nd = Mix_GetNumMusicDecoders();
+    for (int i = 0; i < nd; ++i) {
+        const char *name = Mix_GetMusicDecoder(i);
+        if (!name) continue;
+        if (strlen(decs) + strlen(name) + 3 < sizeof(decs)) {
+            if (decs[0]) strcat(decs, ",");
+            strcat(decs, name);
+        }
+    }
+    snprintf(outBuf, (size_t)bufSize,
+        "画布: %dx%d -> 输出 %dx%d (视图 %d,%d %dx%d)\\n"
+        "音频设备: %s (driver=%s, opened=%d, %dHz %dch)\\n"
+        "音量: BGM=%d SE=%d Voice=%d | MixPlayingMusic=%d\\n"
+        "当前BGM: %s\\n"
+        "音乐解码器: %s\\n"
+        "最近Mix错误: %s",
+        screen_width, screen_height, device_width, device_height,
+        render_view_rect.x, render_view_rect.y, render_view_rect.w, render_view_rect.h,
+        audio_open_flag ? "已开启" : "未开启", drv ? drv : "none", opened, freq, channels,
+        music_volume, se_volume, voice_volume, Mix_PlayingMusic(),
+        music_file_name ? music_file_name : "(无)",
+        decs[0] ? decs : "(无)",
+        Mix_GetError()[0] ? Mix_GetError() : "(无)");
+}
 '''
     open(ons_cpp_path, 'w', encoding='utf-8').write(ons_cpp)
-    print("Patched ONScripter.cpp quit() and Lumina helpers.")
+    print("Patched ONScripter.cpp quit(), audio init, alpha/rect fixes, and Lumina helpers.")
 PYEOF
 
 echo "==> Building OnscripterYuri C++ core..."
@@ -551,7 +736,6 @@ ONSYURI_CXXFLAGS=(
   -DUSE_LUA
   -DUSE_BUILTIN_LAYER_EFFECTS
   -DENABLE_1BYTE_CHAR
-  -DUSE_PARALLEL
   -DSDL_MAIN_HANDLED
   -I"${ONSYURI_SRC}"
   -I"${OUT_INC}"
@@ -593,6 +777,11 @@ normalize_lib "libSDL2_image.a" "libSDL2_image*.a"
 normalize_lib "libSDL2_ttf.a" "libSDL2_ttf*.a"
 normalize_lib "libSDL2_mixer.a" "libSDL2_mixer*.a"
 normalize_lib "libfreetype.a" "libfreetype*.a"
+normalize_lib "libogg.a" "libogg*.a"
+normalize_lib "libvorbis.a" "libvorbis.a"
+normalize_lib "libvorbisfile.a" "libvorbisfile*.a"
+normalize_lib "libopus.a" "libopus.a"
+normalize_lib "libopusfile.a" "libopusfile*.a"
 
 echo "==> Successfully built all OnscripterYuri iOS static libraries:"
 ls -lh "${OUT_LIB}"/*.a

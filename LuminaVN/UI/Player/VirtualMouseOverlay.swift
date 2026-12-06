@@ -176,6 +176,9 @@ private final class VirtualMouseOverlayView: UIView {
     private let menuContainer = UIVisualEffectView(effect: UIBlurEffect(style: .systemUltraThinMaterialDark))
     private let sideButtonsContainer = UIStackView()
     private let hintLabel = UILabel()
+    private let diagContainer = UIVisualEffectView(effect: UIBlurEffect(style: .systemThickMaterialDark))
+    private let diagTextView = UITextView()
+    private var isDiagVisible: Bool = false
 
     private var modeMenuButton: UIButton?
     private var stretchMenuButton: UIButton?
@@ -211,6 +214,7 @@ private final class VirtualMouseOverlayView: UIView {
         setupSideMouseButtons()
         setupFloatingCornerMenu()
         setupHintBanner()
+        setupDiagnosticsOverlay()
         refreshUIState()
 
         if isVirtualMouseEnabled {
@@ -231,6 +235,15 @@ private final class VirtualMouseOverlayView: UIView {
 
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
         guard !isHidden, alpha > 0.01 else { return nil }
+
+        // 0. Allow interaction with live diagnostics modal card when visible
+        if isDiagVisible && !diagContainer.isHidden {
+            if diagContainer.frame.contains(point) {
+                let subPt = diagContainer.convert(point, from: self)
+                return diagContainer.hitTest(subPt, with: event) ?? diagContainer
+            }
+            return self
+        }
 
         // 1. Always allow interaction with the floating corner toggle button (generous hit area)
         if togglePillButton.frame.insetBy(dx: -10, dy: -10).contains(point) {
@@ -379,10 +392,13 @@ private final class VirtualMouseOverlayView: UIView {
         let backlogBtn = makeMenuRowButton(title: "历史对话 (滚轮↑)", icon: "text.bubble")
         backlogBtn.addTarget(self, action: #selector(triggerWheelUp), for: .touchUpInside)
 
+        let diagBtn = makeMenuRowButton(title: "引擎诊断 (音频/画面)", icon: "stethoscope")
+        diagBtn.addTarget(self, action: #selector(openDiagnostics), for: .touchUpInside)
+
         let exitBtn = makeMenuRowButton(title: "保存并退出游戏", icon: "rectangle.portrait.and.arrow.right", destructive: true)
         exitBtn.addTarget(self, action: #selector(tapExitGame), for: .touchUpInside)
 
-        for btn in [modeBtn, sideBtn, stretchBtn, rightClickBtn, skipBtn, autoBtn, backlogBtn, exitBtn] {
+        for btn in [modeBtn, sideBtn, stretchBtn, rightClickBtn, skipBtn, autoBtn, backlogBtn, diagBtn, exitBtn] {
             menuStack.addArrangedSubview(btn)
         }
 
@@ -430,6 +446,74 @@ private final class VirtualMouseOverlayView: UIView {
                 })
             }
         }
+    }
+
+    private func setupDiagnosticsOverlay() {
+        diagContainer.layer.cornerRadius = 16
+        diagContainer.clipsToBounds = true
+        diagContainer.layer.borderWidth = 1
+        diagContainer.layer.borderColor = UIColor.white.withAlphaComponent(0.22).cgColor
+        diagContainer.translatesAutoresizingMaskIntoConstraints = false
+        diagContainer.isHidden = true
+        addSubview(diagContainer)
+
+        let titleLbl = UILabel()
+        titleLbl.text = "引擎运行诊断（音频 / 画面）"
+        titleLbl.font = .systemFont(ofSize: 14, weight: .bold)
+        titleLbl.textColor = .white
+        titleLbl.translatesAutoresizingMaskIntoConstraints = false
+
+        diagTextView.isEditable = false
+        diagTextView.isSelectable = true
+        diagTextView.backgroundColor = UIColor.black.withAlphaComponent(0.35)
+        diagTextView.textColor = UIColor(white: 0.94, alpha: 1.0)
+        diagTextView.font = .monospacedSystemFont(ofSize: 11.5, weight: .regular)
+        diagTextView.layer.cornerRadius = 10
+        diagTextView.textContainerInset = UIEdgeInsets(top: 8, left: 8, bottom: 8, right: 8)
+        diagTextView.translatesAutoresizingMaskIntoConstraints = false
+
+        let copyBtn = makeThumbButton(title: "复制诊断", icon: "doc.on.doc")
+        copyBtn.addTarget(self, action: #selector(copyDiagnostics), for: .touchUpInside)
+
+        let closeBtn = makeThumbButton(title: "关闭", icon: "xmark")
+        closeBtn.addTarget(self, action: #selector(closeDiagnostics), for: .touchUpInside)
+
+        let btnRow = UIStackView(arrangedSubviews: [copyBtn, closeBtn])
+        btnRow.axis = .horizontal
+        btnRow.spacing = 12
+        btnRow.distribution = .fillEqually
+        btnRow.translatesAutoresizingMaskIntoConstraints = false
+
+        diagContainer.contentView.addSubview(titleLbl)
+        diagContainer.contentView.addSubview(diagTextView)
+        diagContainer.contentView.addSubview(btnRow)
+
+        let preferredWidth = diagContainer.widthAnchor.constraint(equalToConstant: 420)
+        preferredWidth.priority = .defaultHigh
+        let preferredHeight = diagContainer.heightAnchor.constraint(equalToConstant: 250)
+        preferredHeight.priority = .defaultHigh
+
+        NSLayoutConstraint.activate([
+            diagContainer.centerXAnchor.constraint(equalTo: centerXAnchor),
+            diagContainer.centerYAnchor.constraint(equalTo: centerYAnchor),
+            diagContainer.widthAnchor.constraint(lessThanOrEqualTo: safeAreaLayoutGuide.widthAnchor, constant: -24),
+            preferredWidth,
+            diagContainer.heightAnchor.constraint(lessThanOrEqualTo: safeAreaLayoutGuide.heightAnchor, constant: -24),
+            preferredHeight,
+
+            titleLbl.topAnchor.constraint(equalTo: diagContainer.contentView.topAnchor, constant: 12),
+            titleLbl.leadingAnchor.constraint(equalTo: diagContainer.contentView.leadingAnchor, constant: 14),
+            titleLbl.trailingAnchor.constraint(equalTo: diagContainer.contentView.trailingAnchor, constant: -14),
+
+            diagTextView.topAnchor.constraint(equalTo: titleLbl.bottomAnchor, constant: 8),
+            diagTextView.leadingAnchor.constraint(equalTo: diagContainer.contentView.leadingAnchor, constant: 12),
+            diagTextView.trailingAnchor.constraint(equalTo: diagContainer.contentView.trailingAnchor, constant: -12),
+
+            btnRow.topAnchor.constraint(equalTo: diagTextView.bottomAnchor, constant: 10),
+            btnRow.leadingAnchor.constraint(equalTo: diagContainer.contentView.leadingAnchor, constant: 14),
+            btnRow.trailingAnchor.constraint(equalTo: diagContainer.contentView.trailingAnchor, constant: -14),
+            btnRow.bottomAnchor.constraint(equalTo: diagContainer.contentView.bottomAnchor, constant: -12)
+        ])
     }
 
     private func makeThumbButton(title: String, icon: String) -> UIButton {
@@ -485,6 +569,7 @@ private final class VirtualMouseOverlayView: UIView {
         cursorView.isHidden = !isVirtualMouseEnabled
         sideButtonsContainer.isHidden = !(isVirtualMouseEnabled && showMouseSideButtons)
         menuContainer.isHidden = !isMenuExpanded
+        diagContainer.isHidden = !isDiagVisible
 
         updateMenuRowTitle(
             modeMenuButton,
@@ -600,6 +685,22 @@ private final class VirtualMouseOverlayView: UIView {
     @objc private func triggerWheelUp() {
         LuminaOnsYuriBridge.injectMouseWheelY(1)
         isMenuExpanded = false
+        refreshUIState()
+    }
+
+    @objc private func openDiagnostics() {
+        diagTextView.text = LuminaOnsYuriBridge.liveDiagnosticsSummary()
+        isMenuExpanded = false
+        isDiagVisible = true
+        refreshUIState()
+    }
+
+    @objc private func copyDiagnostics() {
+        UIPasteboard.general.string = diagTextView.text
+    }
+
+    @objc private func closeDiagnostics() {
+        isDiagVisible = false
         refreshUIState()
     }
 
