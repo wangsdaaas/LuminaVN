@@ -40,8 +40,8 @@ enum SPBLZSSDecoder {
         guard width > 0, height > 0, width <= 8192, height <= 8192 else { return nil }
 
         let widthPad = (4 - (width * 3) % 4) % 4
-        let stride = width * 3 + widthPad
-        let pixelBytes = stride * height
+        let rowStride = width * 3 + widthPad
+        let pixelBytes = rowStride * height
         let totalSize = 54 + pixelBytes
 
         var bmp = [UInt8](repeating: 0, count: totalSize)
@@ -105,14 +105,14 @@ enum SPBLZSSDecoder {
             // Copy zigzag scanlines into bottom-up BMP BGR buffer
             var srcIdx = 0
             for y in 0..<height {
-                let bmpRow = (height - 1 - y) * stride
+                let bmpRow = (height - 1 - y) * rowStride
                 if (y & 1) == 0 {
                     for x in 0..<width {
                         bmp[54 + bmpRow + x * 3 + channel] = channelBuf[srcIdx]
                         srcIdx += 1
                     }
                 } else {
-                    for x in stride(from: width - 1, through: 0, by: -1) {
+                    for x in Swift.stride(from: width - 1, through: 0, by: -1) {
                         bmp[54 + bmpRow + x * 3 + channel] = channelBuf[srcIdx]
                         srcIdx += 1
                     }
