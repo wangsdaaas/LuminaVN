@@ -89,14 +89,14 @@ jobs:
           mkdir -p build/Payload
           cp -R build/LuminaVN.xcarchive/Products/Applications/LuminaVN.app build/Payload/
           cd build
-          zip -qry LuminaVN-2.1.3-ios-unsigned.ipa Payload
-          ls -lh LuminaVN-2.1.3-ios-unsigned.ipa
+          zip -qry LuminaVN-2.1.4-ios-unsigned.ipa Payload
+          ls -lh LuminaVN-2.1.4-ios-unsigned.ipa
 
       - name: Upload Unsigned IPA Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: LuminaVN-2.1.3-ios-unsigned-ipa
-          path: build/LuminaVN-2.1.3-ios-unsigned.ipa
+          name: LuminaVN-2.1.4-ios-unsigned-ipa
+          path: build/LuminaVN-2.1.4-ios-unsigned.ipa
           retention-days: 30
 
 
@@ -108,12 +108,12 @@ jobs:
           dsym_uuid="$(xcrun dwarfdump --uuid "$dsym" | awk '{print $2}')"
           test -n "$app_uuid"
           test "$app_uuid" = "$dsym_uuid"
-          ditto -c -k --keepParent "$dsym" build/LuminaVN-2.1.3-iOS-dSYM.zip
+          ditto -c -k --keepParent "$dsym" build/LuminaVN-2.1.4-iOS-dSYM.zip
 
       - name: Upload iOS Debug Symbols
         uses: actions/upload-artifact@v4
         with:
-          name: LuminaVN-2.1.3-iOS-dSYM
-          path: build/LuminaVN-2.1.3-iOS-dSYM.zip
+          name: LuminaVN-2.1.4-iOS-dSYM
+          path: build/LuminaVN-2.1.4-iOS-dSYM.zip
           if-no-files-found: error
           retention-days: 30

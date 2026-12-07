@@ -100,6 +100,7 @@ cat > "${PLUG_DIR}/LuminaXP3Filter.cpp" <<'EOF'
 #include "DebugIntf.h"
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <string>
 
@@ -123,6 +124,15 @@ public:
 		: m_buff(buff), m_length(len), m_curPos(0)
 	{}
 
+	// The underlying storage buffer belongs to the callback's caller.
+	// A script retaining the accessor must not retain use of that buffer.
+	void DetachBuffer() noexcept
+	{
+		m_buff = nullptr;
+		m_length = 0;
+		m_curPos = 0;
+	}
+
 	tjs_error TJS_INTF_METHOD IsValid(tjs_uint32 flag, const tjs_char *membername, tjs_uint32 *hint, iTJSDispatch2 *objthis) override
 	{
 		return m_buff ? TJS_S_TRUE : TJS_S_FALSE;
@@ -130,7 +140,7 @@ public:
 
 	tjs_error TJS_INTF_METHOD Invalidate(tjs_uint32 flag, const tjs_char *membername, tjs_uint32 *hint, iTJSDispatch2 *objthis) override
 	{
-		m_buff = nullptr;
+		DetachBuffer();
 		return TJS_S_OK;
 	}
 
@@ -290,9 +300,13 @@ lumina_xp3_extraction_filter(tTVPXP3ExtractionFilterInfo *info)
 
 	tTJSVariant vHash((tjs_int64)info->FileHash);
 	tTJSVariant vOffset((tjs_int64)info->Offset);
-	LuminaBinaryAccessor *acc = new LuminaBinaryAccessor((unsigned char *)info->Buffer, info->BufferSize);
-	tTJSVariant vBuf(acc);
-	acc->Release();
+	auto detachAndRelease = [](LuminaBinaryAccessor *accessor) noexcept {
+		accessor->DetachBuffer();
+		accessor->Release();
+	};
+	std::unique_ptr<LuminaBinaryAccessor, decltype(detachAndRelease)> acc(
+		new LuminaBinaryAccessor((unsigned char *)info->Buffer, info->BufferSize), detachAndRelease);
+	tTJSVariant vBuf(acc.get());
 	tTJSVariant vLen((tjs_int64)info->BufferSize);
 	ttstr fname(g_lumina_tls_xp3_filename);
 	tTJSVariant vName(fname);
@@ -428,7 +442,11 @@ typedef enum {
     LuminaKrkrStartupEntryScript,
     LuminaKrkrStartupVideo,
     LuminaKrkrStartupRenderer,
-    LuminaKrkrStartupEventLoop
+    LuminaKrkrStartupEventLoop,
+    LuminaKrkrStartupEntryLookup,
+    LuminaKrkrStartupEntryByteCode,
+    LuminaKrkrStartupEntryTextRead,
+    LuminaKrkrStartupEntryTextExecute
 } LuminaKrkrStartupStage;
 typedef void (*LuminaKrkrStartupCallback)(LuminaKrkrStartupStage stage);
 
@@ -1356,6 +1374,36 @@ void TVPUninitScriptEngine()
 \tTVPScriptEngine->Shutdown();'''
     assert txt.count(old_shutdown) == 1, "TJS VM shutdown anchor not found"
     txt = txt.replace(old_shutdown, new_shutdown, 1)
+
+    # Tag only the top-level entry script, not patch.tjs or nested include calls.
+    storage_overload = '''void TVPExecuteStorage(const ttstr &name, iTJSDispatch2 *context, tTJSVariant *result, bool isexpression,
+\tconst tjs_char * modestr)
+{
+\t// execute storage which contains script'''
+    traced_overload = '''static thread_local bool g_lumina_trace_entry_storage = false;
+
+void TVPExecuteStorage(const ttstr &name, iTJSDispatch2 *context, tTJSVariant *result, bool isexpression,
+\tconst tjs_char * modestr)
+{
+\tconst bool traceEntry = g_lumina_trace_entry_storage;
+\tg_lumina_trace_entry_storage = false;
+\t// execute storage which contains script'''
+    assert txt.count(storage_overload) == 1, "TJS entry storage overload changed upstream"
+    txt = txt.replace(storage_overload, traced_overload, 1)
+
+    storage_start = txt.index(traced_overload)
+    storage_end = txt.index('\n//---------------------------------------------------------------------------', storage_start)
+    entry_storage = txt[storage_start:storage_end]
+    entry_markers = [
+        ('\t\ttTJSBinaryStream* stream = TVPCreateBinaryStreamForRead(place, modestr);', 'LuminaKrkrStartupEntryByteCode'),
+        ('\tiTJSTextReadStream * stream = TVPCreateTextStreamForReadByEncoding(place, modestr,TVPScriptTextEncoding);', 'LuminaKrkrStartupEntryTextRead'),
+        ('\t\tif(!isexpression)\n', 'LuminaKrkrStartupEntryTextExecute'),
+    ]
+    for anchor, stage in entry_markers:
+        assert entry_storage.count(anchor) == 1, f"TJS storage phase anchor not found: {stage}"
+        indent = anchor[:len(anchor) - len(anchor.lstrip())]
+        entry_storage = entry_storage.replace(anchor, f'{indent}if (traceEntry) lumina_krkr_report_startup_stage({stage});\n' + anchor, 1)
+    txt = txt[:storage_start] + entry_storage + txt[storage_end:]
     old_exec_st = '''void TVPExecuteStartupScript()
 {
 \t// execute "startup.tjs"
@@ -1385,6 +1433,12 @@ void lumina_krkr_reset_script_engine_state(void)
 \tTVPScriptEngineUninit = false;
 \tTVPScriptTextEncoding = TJS_W("UTF-8");
 \tTVPStartupScriptName = TJS_W("startup.tjs");
+}
+
+static void lumina_krkr_execute_entry_script(const ttstr &entry)
+{
+\tg_lumina_trace_entry_storage = true;
+\tTVPExecuteStorage(entry);
 }
 
 void TVPExecuteStartupScript()
@@ -1432,18 +1486,19 @@ void TVPExecuteStartupScript()
 \t\ttry
 \t\t{
 \t\t\tTVPAddLog( TVPInfoLoadingStartupScript + TVPStartupScriptName );
+\t\t\tlumina_krkr_report_startup_stage(LuminaKrkrStartupEntryLookup);
 \t\t\tif (TVPIsExistentStorage(TVPStartupScriptName))
 \t\t\t{
-\t\t\t\tTVPExecuteStorage(TVPStartupScriptName);
+\t\t\t\tlumina_krkr_execute_entry_script(TVPStartupScriptName);
 \t\t\t}
 \t\t\telse if (TVPIsExistentStorage(TJS_W("System/Initialize.tjs")))
 \t\t\t{
 \t\t\t\tTVPAddImportantLog(TJS_W("(info) startup.tjs not found; falling back to System/Initialize.tjs"));
-\t\t\t\tTVPExecuteStorage(TJS_W("System/Initialize.tjs"));
+\t\t\t\tlumina_krkr_execute_entry_script(TJS_W("System/Initialize.tjs"));
 \t\t\t}
 \t\t\telse
 \t\t\t{
-\t\t\t\tTVPExecuteStorage(TVPStartupScriptName);
+\t\t\t\tlumina_krkr_execute_entry_script(TVPStartupScriptName);
 \t\t\t}
 \t\t\tTVPAddLog( (const tjs_char*)TVPInfoStartupScriptEnded );
 \t\t}

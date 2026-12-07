@@ -94,12 +94,18 @@ static void luminaOnKrkrStartupStage(LuminaKrkrStartupStage stage) {
         case LuminaKrkrStartupVideo: message = @"[K10] 正在初始化 SDL 视频"; break;
         case LuminaKrkrStartupRenderer: message = @"[K11] 正在创建 SDL 窗口和渲染器"; break;
         case LuminaKrkrStartupEventLoop: message = @"[K12] 已进入游戏事件循环，尚未显示窗口"; break;
+        case LuminaKrkrStartupEntryLookup: message = @"[K13] 正在定位入口文件或读取封包索引"; break;
+        case LuminaKrkrStartupEntryByteCode: message = @"[K14] 正在打开入口文件或处理 TJS 字节码"; break;
+        case LuminaKrkrStartupEntryTextRead: message = @"[K15] 正在读取并解码入口文本"; break;
+        case LuminaKrkrStartupEntryTextExecute: message = @"[K16] 正在执行入口文本脚本"; break;
     }
     if (!message) return;
     // Save the log before advancing the marker, so a restart can still show
     // native startup output even when the engine never returns to the bridge.
     if (stage == LuminaKrkrStartupEntryScript || stage == LuminaKrkrStartupVideo ||
-        stage == LuminaKrkrStartupEventLoop) {
+        stage == LuminaKrkrStartupEventLoop || stage == LuminaKrkrStartupEntryLookup ||
+        stage == LuminaKrkrStartupEntryByteCode || stage == LuminaKrkrStartupEntryTextRead ||
+        stage == LuminaKrkrStartupEntryTextExecute) {
         luminaKrkrSnapshotStartupLog(runner.saveDir);
     }
     luminaKrkrRecordStage(runner.saveDir, message);
