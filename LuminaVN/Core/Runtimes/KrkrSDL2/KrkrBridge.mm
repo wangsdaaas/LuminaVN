@@ -4,6 +4,10 @@
 #include <unistd.h>
 #include <limits.h>
 
+static NSString *luminaKrkrStagePath(NSString *saveDir) {
+    return [saveDir stringByAppendingPathComponent:@".krkr-session-stage"];
+}
+
 #if defined(LUMINA_HAS_KRKRSDL2) && LUMINA_HAS_KRKRSDL2
 
 #ifndef SDL_MAIN_HANDLED
@@ -28,6 +32,15 @@ static std::atomic<int> gKrkrOutH{1290};
 static std::atomic<int> gKrkrStretched{0};
 static NSString *gKrkrEntryLabel = @"";
 static NSString *gKrkrFontLabel = @"";
+
+// Write only the current stage, not game contents or file paths. No signal
+// handler: if the process terminates, the previous atomic write survives.
+static void luminaKrkrRecordStage(NSString *saveDir, NSString *stage) {
+    [stage writeToFile:luminaKrkrStagePath(saveDir)
+            atomically:YES
+              encoding:NSUTF8StringEncoding
+                 error:nil];
+}
 
 @interface LuminaKrkrRunner : NSObject
 @property (nonatomic, copy) NSString *gameRoot;
@@ -117,12 +130,18 @@ static void luminaOnKrkrWindowCreated(void *rawSdlWin) {
     if (!runner) return;
 
     UIWindow *uiWin = luminaKrkrFindUIWindow(sdlWin);
-    if (uiWin) {
-        [uiWin makeKeyAndVisible];
-        if (!runner.didNotifyWindowReady && runner.onWindowReady) {
-            runner.didNotifyWindowReady = YES;
+    if (!uiWin) return;
+    BOOL firstWindow = !runner.didNotifyWindowReady;
+    if (firstWindow) {
+        runner.didNotifyWindowReady = YES;
+        luminaKrkrRecordStage(runner.saveDir, @"SDL 窗口已创建，正在显示游戏界面");
+    }
+    [uiWin makeKeyAndVisible];
+    if (firstWindow) {
+        if (runner.onWindowReady) {
             runner.onWindowReady(uiWin);
         }
+        luminaKrkrRecordStage(runner.saveDir, @"游戏窗口已显示，正在运行游戏");
     }
 }
 
@@ -179,6 +198,7 @@ static NSString *luminaKrkrRegisterAllFonts(NSString *gameRoot, NSArray<NSString
 @implementation LuminaKrkrRunner
 
 - (void)runOnRunLoop {
+    luminaKrkrRecordStage(self.saveDir, @"正在准备 SDL 和音频");
     NSString *errorMsg = nil;
     UIWindow *previousKeyWindow = nil;
     for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
@@ -223,6 +243,7 @@ static NSString *luminaKrkrRegisterAllFonts(NSString *gameRoot, NSArray<NSString
     lumina_krkr_set_stretch(self.stretchFullscreen ? 1 : 0);
     lumina_krkr_set_window_callback(luminaOnKrkrWindowCreated);
 
+    luminaKrkrRecordStage(self.saveDir, @"正在注册字体");
     NSString *defaultFace = luminaKrkrRegisterAllFonts(self.gameRoot, self.fallbackFontPaths);
     gKrkrFontLabel = defaultFace.length > 0 ? defaultFace : @"(未检测到字体)";
 
@@ -263,9 +284,11 @@ static NSString *luminaKrkrRegisterAllFonts(NSString *gameRoot, NSArray<NSString
     }
     argvPtrs.push_back(nullptr);
 
+    luminaKrkrRecordStage(self.saveDir, @"已进入原生引擎，尚未显示游戏窗口");
     SDL_iPhoneSetEventPump(SDL_TRUE);
     int exitCode = lumina_krkr_run_session((int)argStorage.size(), argvPtrs.data());
     SDL_iPhoneSetEventPump(SDL_FALSE);
+    luminaKrkrRecordStage(self.saveDir, @"引擎已返回，正在恢复游戏库界面");
 
     lumina_krkr_set_window_callback(nullptr);
     gKrkrWindowID.store(0);
@@ -299,14 +322,14 @@ static NSString *luminaKrkrRegisterAllFonts(NSString *gameRoot, NSArray<NSString
         chdir(prevCwd);
     }
 
-    gKrkrRunning.store(false);
-
     if (previousKeyWindow) {
         [previousKeyWindow makeKeyAndVisible];
     }
 
+    [[NSFileManager defaultManager] removeItemAtPath:luminaKrkrStagePath(self.saveDir) error:nil];
     void (^done)(NSString * _Nullable) = self.completion;
     gActiveKrkrRunner = nil;
+    gKrkrRunning.store(false);
     if (done) {
         done(errorMsg);
     }
@@ -318,6 +341,13 @@ static NSString *luminaKrkrRegisterAllFonts(NSString *gameRoot, NSArray<NSString
 
 + (BOOL)isAvailable {
     return YES;
+}
+
++ (nullable NSString *)interruptedLaunchStageInSaveDir:(NSString *)saveDir {
+    NSString *stage = [NSString stringWithContentsOfFile:luminaKrkrStagePath(saveDir)
+                                                encoding:NSUTF8StringEncoding
+                                                   error:nil];
+    return stage.length > 0 ? stage : nil;
 }
 
 + (void)launchGameAtPath:(NSString *)gameRoot
@@ -486,6 +516,10 @@ static NSString *luminaKrkrRegisterAllFonts(NSString *gameRoot, NSArray<NSString
 
 + (BOOL)isAvailable {
     return NO;
+}
+
++ (nullable NSString *)interruptedLaunchStageInSaveDir:(NSString *)saveDir {
+    return nil;
 }
 
 + (void)launchGameAtPath:(NSString *)gameRoot

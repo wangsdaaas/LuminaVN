@@ -563,13 +563,35 @@ private struct KrkrSDL2PlayerScreen: View {
 
     @State private var sessionStart = Date()
     @State private var errorMessage: String?
-    @State private var didLaunch = false
+    @State private var didCheckPreviousSession = false
+    @State private var interruptedStage: String?
+    @State private var pendingLaunch: DispatchWorkItem?
+
+    private var saveDir: URL {
+        store.savesRootURL.appendingPathComponent("KrkrSDL2_\(game.id.uuidString)", isDirectory: true)
+    }
 
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
 
-            if let error = errorMessage {
+            if let stage = interruptedStage {
+                VStack(spacing: 14) {
+                    Text("上次 KiriKiri 会话未正常结束")
+                        .font(.headline)
+                    Text("最后记录：\(stage)")
+                        .font(.footnote)
+                        .textSelection(.enabled)
+                    HStack(spacing: 12) {
+                        Button("复制阶段") { UIPasteboard.general.string = stage }
+                        Button("返回游戏库") { finishAndExit() }
+                        Button("重试") { scheduleLaunch() }
+                            .buttonStyle(.borderedProminent)
+                    }
+                }
+                .padding(22)
+                .background(LuminaTheme.surface, in: RoundedRectangle(cornerRadius: 18))
+            } else if let error = errorMessage {
                 VStack(spacing: 14) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.largeTitle)
@@ -612,28 +634,46 @@ private struct KrkrSDL2PlayerScreen: View {
         }
         .statusBarHidden(true)
         .onAppear {
-            guard !didLaunch else { return }
-            didLaunch = true
-            sessionStart = Date()
-            UIApplication.shared.isIdleTimerDisabled = store.settings.keepScreenAwake
-            AppDelegate.applyOrientation(store.settings.playerOrientation)
-
-            // Wait briefly for rotation geometry to settle before SDL2 creates its Metal window
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.30) {
-                launchKrkrSDL2()
+            guard !didCheckPreviousSession else { return }
+            didCheckPreviousSession = true
+            if let stage = LuminaKrkrBridge.interruptedLaunchStage(inSaveDir: saveDir.path) {
+                interruptedStage = stage
+            } else {
+                scheduleLaunch()
             }
         }
         .onDisappear {
+            pendingLaunch?.cancel()
+            pendingLaunch = nil
             VirtualMouseOverlayManager.shared.hide()
             UIApplication.shared.isIdleTimerDisabled = false
             AppDelegate.resetToFlexibleOrientation()
         }
     }
 
+    private func scheduleLaunch() {
+        pendingLaunch?.cancel()
+        interruptedStage = nil
+        sessionStart = Date()
+        UIApplication.shared.isIdleTimerDisabled = store.settings.keepScreenAwake
+        AppDelegate.applyOrientation(store.settings.playerOrientation)
+
+        // Wait for rotation geometry before SDL creates a window.
+        let launch = DispatchWorkItem {
+            pendingLaunch = nil
+            launchKrkrSDL2()
+        }
+        pendingLaunch = launch
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.30, execute: launch)
+    }
+
     private func launchKrkrSDL2() {
-        let saveDir = store.savesRootURL
-            .appendingPathComponent("KrkrSDL2_\(game.id.uuidString)", isDirectory: true)
-        try? FileManager.default.createDirectory(at: saveDir, withIntermediateDirectories: true)
+        do {
+            try FileManager.default.createDirectory(at: saveDir, withIntermediateDirectories: true)
+        } catch {
+            errorMessage = "无法准备 KiriKiri 存档目录：\(error.localizedDescription)"
+            return
+        }
 
         let fallbackFonts = SystemFontHelper.resolveCJKFallbackFontPaths()
         let stretch = store.settings.stretchFullscreen

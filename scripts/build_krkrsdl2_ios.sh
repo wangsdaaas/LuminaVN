@@ -1437,10 +1437,65 @@ static std::atomic<int> g_lumina_krkr_logical_h{720};'''
     assert old_wrecv in txt, "window_receive_event decl not found in SDLApplication.cpp"
     txt = txt.replace(old_wrecv, new_wrecv, 1)
 
-    # Fire window-ready callback right after TVPWindowWindow constructor finishes
+    # Keep an unfinished window out of the global list. SDL initialization can
+    # throw, and C++ will not call this class's destructor if construction fails.
+    early_window_link = """\tthis->_nextWindow = nullptr;
+\tthis->_prevWindow = _lastWindowWindow;
+\t_lastWindowWindow = this;
+\tif (this->_prevWindow)
+\t{
+\t\tthis->_prevWindow->_nextWindow = this;
+\t}
+\tif (!_currentWindowWindow)
+\t{
+\t\t_currentWindowWindow = this;
+\t}
+"""
+    assert early_window_link in txt, "Window list setup not found in TVPWindowWindow constructor"
+    txt = txt.replace(early_window_link, '', 1)
+
+    # Release the SDL window on explicit graphics initialization errors.
+    old_gl_error = '\t\t\tTVPThrowExceptionMessage(TJS_W("Cannot create SDL context: %1"), ttstr(SDL_GetError()));'
+    new_gl_error = """\t\t\tconst ttstr message(SDL_GetError());
+\t\t\tSDL_DestroyWindow(this->window);
+\t\t\tthis->window = nullptr;
+\t\t\tTVPThrowExceptionMessage(TJS_W("Cannot create SDL context: %1"), message);"""
+    assert old_gl_error in txt, "SDL context failure handler not found"
+    txt = txt.replace(old_gl_error, new_gl_error, 1)
+
+    old_bitmap_init = """\t\tthis->bitmapCompletion = new TVPSDLBitmapCompletion();
+\t\tif (!this->renderer)
+\t\t{
+\t\t\tthis->surface = SDL_GetWindowSurface(this->window);
+\t\t\tif (!this->surface)
+\t\t\t{
+\t\t\t\tTVPAddLog(ttstr("Cannot get surface from SDL window: ") + ttstr(SDL_GetError()));
+\t\t\t}
+\t\t\tthis->bitmapCompletion->surface = this->surface;
+\t\t}
+\t\tif (!this->renderer && !this->surface)
+\t\t{
+\t\t\tTVPThrowExceptionMessage(TJS_W("Cannot get surface or renderer from SDL window"));
+\t\t}"""
+    new_bitmap_init = """\t\tif (!this->renderer)
+\t\t{
+\t\t\tthis->surface = SDL_GetWindowSurface(this->window);
+\t\t\tif (!this->surface)
+\t\t\t{
+\t\t\t\tconst ttstr message(SDL_GetError());
+\t\t\t\tSDL_DestroyWindow(this->window);
+\t\t\t\tthis->window = nullptr;
+\t\t\t\tTVPThrowExceptionMessage(TJS_W("Cannot get surface or renderer from SDL window: %1"), message);
+\t\t\t}
+\t\t}
+\t\tthis->bitmapCompletion = new TVPSDLBitmapCompletion();
+\t\tif (this->surface) this->bitmapCompletion->surface = this->surface;"""
+    assert old_bitmap_init in txt, "SDL bitmap initialization block not found"
+    txt = txt.replace(old_bitmap_init, new_bitmap_init, 1)
+
+    # Publish the window and notify the host only after SDL setup succeeded.
     old_addwin = '\tApplication->AddWindow(this);\n}'
-    new_addwin = '''\tApplication->AddWindow(this);
-\tif (this->window)
+    new_addwin = '\tApplication->AddWindow(this);\n' + early_window_link + '''\tif (this->window)
 \t{
 \t\tLuminaKrkrWindowCallback cb = g_lumina_win_cb.load();
 \t\tif (cb) cb((void *)this->window);

@@ -8,6 +8,10 @@ NS_ASSUME_NONNULL_BEGIN
 /// Returns YES if native C++ krkrsdl2 static libraries are linked into this build.
 + (BOOL)isAvailable;
 
+/// Last recorded stage if this game's previous native session did not return to the host.
++ (nullable NSString *)interruptedLaunchStageInSaveDir:(NSString *)saveDir
+    NS_SWIFT_NAME(interruptedLaunchStage(inSaveDir:));
+
 /// Launches a KiriKiri2 / KiriKiriZ / Kirikiroid2 game using native C++ krkrsdl2 + FAudio + SDL2 (Metal).
 /// `entryPath` is the resolved startup directory or .xp3 archive (e.g. 启动游戏.xp3 / data.xp3 / data/).
 /// Must be called on the main thread; schedules execution on NSRunLoop so dispatch_get_main_queue() stays unblocked.
