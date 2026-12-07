@@ -56,6 +56,30 @@ static void luminaKrkrRecordStage(NSString *saveDir, NSString *stage) {
 
 static LuminaKrkrRunner *gActiveKrkrRunner = nil;
 
+// Upstream reports these checkpoints from the main-thread startup path. Keep
+// the first-window milestone once reached; don't relabel later game windows.
+static void luminaOnKrkrStartupStage(LuminaKrkrStartupStage stage) {
+    if (![NSThread isMainThread]) return;
+    LuminaKrkrRunner *runner = gActiveKrkrRunner;
+    if (!runner || runner.didNotifyWindowReady) return;
+    NSString *message = nil;
+    switch (stage) {
+        case LuminaKrkrStartupArguments: message = @"[K01] 正在读取启动参数"; break;
+        case LuminaKrkrStartupPlatform: message = @"[K02] 正在初始化原生平台"; break;
+        case LuminaKrkrStartupTJS: message = @"[K03] 正在初始化 TJS 脚本引擎"; break;
+        case LuminaKrkrStartupExtensions: message = @"[K04] 正在注册内置扩展"; break;
+        case LuminaKrkrStartupProject: message = @"[K05] 正在初始化项目目录与资源路径"; break;
+        case LuminaKrkrStartupSubsystems: message = @"[K06] 正在初始化游戏子系统"; break;
+        case LuminaKrkrStartupCompatibility: message = @"[K07] 正在初始化兼容层"; break;
+        case LuminaKrkrStartupPreload: message = @"[K08] 正在预加载游戏脚本"; break;
+        case LuminaKrkrStartupEntryScript: message = @"[K09] 正在读取或运行游戏入口脚本"; break;
+        case LuminaKrkrStartupVideo: message = @"[K10] 正在初始化 SDL 视频"; break;
+        case LuminaKrkrStartupRenderer: message = @"[K11] 正在创建 SDL 窗口和渲染器"; break;
+        case LuminaKrkrStartupEventLoop: message = @"[K12] 已进入游戏事件循环，尚未显示窗口"; break;
+    }
+    if (message) luminaKrkrRecordStage(runner.saveDir, message);
+}
+
 static void luminaKrkrRefreshMetricsMainThread(void) {
     SDL_Window *win = (SDL_Window *)lumina_krkr_get_active_window();
     if (win) {
@@ -284,10 +308,12 @@ static NSString *luminaKrkrRegisterAllFonts(NSString *gameRoot, NSArray<NSString
     }
     argvPtrs.push_back(nullptr);
 
-    luminaKrkrRecordStage(self.saveDir, @"已进入原生引擎，尚未显示游戏窗口");
+    luminaKrkrRecordStage(self.saveDir, @"[K00] 正在启用 SDL 的 iOS 事件循环");
+    lumina_krkr_set_startup_callback(luminaOnKrkrStartupStage);
     SDL_iPhoneSetEventPump(SDL_TRUE);
     int exitCode = lumina_krkr_run_session((int)argStorage.size(), argvPtrs.data());
     SDL_iPhoneSetEventPump(SDL_FALSE);
+    lumina_krkr_set_startup_callback(nullptr);
     luminaKrkrRecordStage(self.saveDir, @"引擎已返回，正在恢复游戏库界面");
 
     lumina_krkr_set_window_callback(nullptr);

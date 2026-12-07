@@ -416,6 +416,25 @@ extern "C" {
 
 typedef void (*LuminaKrkrWindowCallback)(void *sdl_window);
 
+typedef enum {
+    LuminaKrkrStartupArguments,
+    LuminaKrkrStartupPlatform,
+    LuminaKrkrStartupTJS,
+    LuminaKrkrStartupExtensions,
+    LuminaKrkrStartupProject,
+    LuminaKrkrStartupSubsystems,
+    LuminaKrkrStartupCompatibility,
+    LuminaKrkrStartupPreload,
+    LuminaKrkrStartupEntryScript,
+    LuminaKrkrStartupVideo,
+    LuminaKrkrStartupRenderer,
+    LuminaKrkrStartupEventLoop
+} LuminaKrkrStartupStage;
+typedef void (*LuminaKrkrStartupCallback)(LuminaKrkrStartupStage stage);
+
+void lumina_krkr_set_startup_callback(LuminaKrkrStartupCallback cb);
+void lumina_krkr_report_startup_stage(LuminaKrkrStartupStage stage);
+
 void lumina_krkr_reset_session_state(void);
 void lumina_krkr_set_window_callback(LuminaKrkrWindowCallback cb);
 int  lumina_krkr_register_system_font(const char *path_utf8, char *out_first_face, int out_cap);
@@ -455,6 +474,11 @@ def read_lf(rel):
 
 def write_lf(p, txt):
     open(p, 'w', encoding='utf-8').write(txt)
+
+def annotate_startup(txt, line, stage):
+    assert txt.count(line) == 1, f"Expected one startup anchor for {stage}: {line!r}"
+    indent = line[:len(line) - len(line.lstrip())]
+    return txt.replace(line, f'{indent}lumina_krkr_report_startup_stage({stage});\n'+line, 1)
 
 # -----------------------------------------------------------------------------
 # A. Patch external/FAudio/CMakeLists.txt so it never overwrites iOS deployment target with macOS 10.9
@@ -799,6 +823,69 @@ void lumina_krkr_reset_extension_state(void)
     print("Patched Extension.cpp (preserve static plugin class installers across sessions).")
 
 # -----------------------------------------------------------------------------
+# F2. ncbind holds a static class-info record per native C++ type. Its raw
+#     class objects are owned by the TJS VM; only reset that metadata after
+#     destroying the VM. Include registered, attached, and required classes.
+# -----------------------------------------------------------------------------
+p, txt = read_lf('external/lumina_plugins/ncbind/ncbind.hpp')
+if 'lumina_krkr_track_ncbind_class' not in txt:
+    old_info = 'template <class T>\nstruct ncbClassInfo {'
+    new_info = '''#ifdef TVP_COMPILING_KRKRSDL2
+void lumina_krkr_track_ncbind_class(void (*clear_class)());
+#endif
+
+template <class T>
+struct ncbClassInfo {'''
+    assert txt.count(old_info) == 1, "ncbind class-info definition not found"
+    txt = txt.replace(old_info, new_info, 1)
+    old_set = '\t\tif (_info.initialized) return false;\n\t\t_info.name = name;'
+    new_set = '''\t\tif (_info.initialized) return false;
+#ifdef TVP_COMPILING_KRKRSDL2
+\t\tlumina_krkr_track_ncbind_class(&Clear);
+#endif
+\t\t_info.name = name;'''
+    assert txt.count(old_set) == 1, "ncbind registration state not found"
+    txt = txt.replace(old_set, new_set, 1)
+    # Include the class in a real same-session registration error.
+    old_dup_attach = 'TVPThrowExceptionMessage(TJS_W("Already registerd class:"), ttstr(_className));'
+    old_dup_other = 'TVPThrowExceptionMessage(TJS_W("Already registerd class."));'
+    new_dup = 'TVPThrowExceptionMessage(TJS_W("Already registered class: %1"), ttstr(_className));'
+    assert txt.count(old_dup_attach) == 1 and txt.count(old_dup_other) == 2, "ncbind diagnostics changed upstream"
+    txt = txt.replace(old_dup_attach, new_dup).replace(old_dup_other, new_dup)
+    write_lf(p, txt)
+
+p, txt = read_lf('external/lumina_plugins/ncbind/ncbind.cpp')
+if 'void lumina_krkr_reset_ncbind_classes()' not in txt:
+    txt += '''
+#ifdef TVP_COMPILING_KRKRSDL2
+#include <vector>
+
+namespace {
+using LuminaNCBindResetter = void (*)();
+std::vector<LuminaNCBindResetter>& luminaNCBindSessionClasses()
+{
+\tstatic std::vector<LuminaNCBindResetter> classes;
+\treturn classes;
+}
+}
+
+void lumina_krkr_track_ncbind_class(void (*clear_class)())
+{
+\tluminaNCBindSessionClasses().push_back(clear_class);
+}
+
+void lumina_krkr_reset_ncbind_classes() noexcept
+{
+\tauto &classes = luminaNCBindSessionClasses();
+\tfor (auto clear_class : classes) clear_class();
+\tclasses.clear();
+}
+#endif
+'''
+    write_lf(p, txt)
+    print("Patched ncbind class metadata for repeated native sessions.")
+
+# -----------------------------------------------------------------------------
 # G. Patch src/core/base/sdl2/PluginImpl.cpp:
 #    1) Log Plugins.link calls when external DLL loading is disabled
 #    2) Deduplicate TVPRegisterTSSWaveDecoder across repeated game sessions
@@ -964,6 +1051,20 @@ extern "C" void lumina_krkr_get_recent_log(char *buf, int cap) {
 \tTVPTerminateAsync(1);'''
     assert old_se in txt, "ShowException SDL_ShowSimpleMessageBox not found in Application.cpp"
     txt = txt.replace(old_se, new_se, 1)
+
+    txt = annotate_startup(txt, '\t\tTVPInitScriptEngine();\n', 'LuminaKrkrStartupTJS')
+    txt = annotate_startup(txt, '\t\tTVPInitializeBaseSystems();\n', 'LuminaKrkrStartupProject')
+    txt = annotate_startup(txt, '\t\tTVPSystemInit();\n', 'LuminaKrkrStartupSubsystems')
+
+    # Keep the host startup/exit flow responsive if no SDL event ever arrives.
+    old_wait = '\t\tSDL_WaitEvent(NULL);'
+    new_wait = '''#if defined(__APPLE__) && TARGET_OS_IPHONE
+\t\tSDL_WaitEventTimeout(NULL, 16);
+#else
+\t\tSDL_WaitEvent(NULL);
+#endif'''
+    assert txt.count(old_wait) == 1, "SDL event wait anchor not found in Application.cpp"
+    txt = txt.replace(old_wait, new_wait, 1)
     write_lf(p, txt)
     print("Patched Application.cpp (dynamic iOS ExePath, tail log capture, non-blocking ShowException).")
 
@@ -1225,6 +1326,35 @@ TJS_END_NATIVE_STATIC_METHOD_DECL(/*func. name*/setXP3ArchiveContentFilter)
 # -----------------------------------------------------------------------------
 p, txt = read_lf('external/krkrz/base/ScriptMgnIntf.cpp')
 if 'lumina_krkr_reset_script_engine_state' not in txt:
+    script_header = '#include "ScriptMgnIntf.h"'
+    assert txt.count(script_header) == 1, "ScriptMgnIntf header anchor not found"
+    txt = txt.replace(script_header, script_header + '\n#include "LuminaKrkrHooks.h"', 1)
+    txt = annotate_startup(txt, '\tTVPCauseAtInstallExtensionClass( global );\n', 'LuminaKrkrStartupExtensions')
+
+    old_shutdown = '''static bool TVPScriptEngineUninit = false;
+void TVPUninitScriptEngine()
+{
+\tif(TVPScriptEngineUninit) return;
+\tTVPScriptEngineUninit = true;
+
+\tTVPScriptEngine->Shutdown();'''
+    new_shutdown = '''extern void lumina_krkr_reset_ncbind_classes() noexcept;
+
+static bool TVPScriptEngineUninit = false;
+void TVPUninitScriptEngine()
+{
+\tif(TVPScriptEngineUninit) return;
+\tTVPScriptEngineUninit = true;
+
+\t// Keep class metadata available to TJS finalizers until the VM is done.
+\tstruct ResetNCBindClasses {
+\t\t~ResetNCBindClasses() { lumina_krkr_reset_ncbind_classes(); }
+\t} resetNCBindClasses;
+
+\tif (!TVPScriptEngine) return;
+\tTVPScriptEngine->Shutdown();'''
+    assert txt.count(old_shutdown) == 1, "TJS VM shutdown anchor not found"
+    txt = txt.replace(old_shutdown, new_shutdown, 1)
     old_exec_st = '''void TVPExecuteStartupScript()
 {
 \t// execute "startup.tjs"
@@ -1259,9 +1389,11 @@ void lumina_krkr_reset_script_engine_state(void)
 void TVPExecuteStartupScript()
 {
 \t// 1. Load Kirikiroid2 xp3filter.tjs BEFORE opening any encrypted XP3 archive
+\tlumina_krkr_report_startup_stage(LuminaKrkrStartupCompatibility);
 \tlumina_krkr_load_xp3filter();
 
 \t// 2. Auto-execute Kirikiroid2 patch.tjs (from game root or entry archive) BEFORE startup.tjs
+\tlumina_krkr_report_startup_stage(LuminaKrkrStartupPreload);
 \ttry
 \t{
 \t\tttstr patchPath = TVPGetAppPath() + TJS_W("patch.tjs");
@@ -1293,6 +1425,7 @@ void TVPExecuteStartupScript()
 \t}
 
 \t// 3. Execute startup.tjs (with Kirikiroid2 fallback to System/Initialize.tjs if missing)
+\tlumina_krkr_report_startup_stage(LuminaKrkrStartupEntryScript);
 \ttry
 \t{
 \t\ttry
@@ -1416,17 +1549,28 @@ extern void lumina_krkr_reset_sysinit_state(void);
 extern void lumina_krkr_reset_atexit_state(void);
 extern void lumina_krkr_reset_extension_state(void);
 extern void lumina_krkr_reset_script_engine_state(void);
+extern void lumina_krkr_reset_ncbind_classes() noexcept;
 extern void lumina_krkr_reset_xp3filter(void);
 extern void TVPSetDefaultReadEncoding(const ttstr& encoding);
 extern void lumina_krkr_clear_logs(void);
 
 static std::atomic<LuminaKrkrWindowCallback> g_lumina_win_cb{nullptr};
+static std::atomic<LuminaKrkrStartupCallback> g_lumina_startup_cb{nullptr};
 static std::atomic<bool> g_lumina_krkr_force_quit{false};
 static std::atomic<bool> g_lumina_krkr_stretch{false};
 static std::atomic<int> g_lumina_krkr_logical_w{1280};
 static std::atomic<int> g_lumina_krkr_logical_h{720};'''
     assert old_hdr in txt, "#include SDLBitmapCompletion.h not found in SDLApplication.cpp"
     txt = txt.replace(old_hdr, new_hdr, 1)
+
+    txt = annotate_startup(txt, '\tif (!SDL_WasInit(SDL_INIT_VIDEO))\n', 'LuminaKrkrStartupVideo')
+    window_creation = '\tthis->window = SDL_CreateWindow("krkrsdl2", new_window_x, new_window_y, new_window_w, new_window_h, window_flags);\n'
+    txt = annotate_startup(txt, window_creation, 'LuminaKrkrStartupRenderer')
+
+    # Permit cleanup of partially decoded arguments if allocation/conversion throws.
+    old_wargs = '_wargv = new tjs_char*[argc];'
+    assert txt.count(old_wargs) == 1, "Wide argv allocation anchor not found"
+    txt = txt.replace(old_wargs, '_wargv = new tjs_char*[argc]();', 1)
 
     # Expose getters on TVPWindowWindow
     old_wrecv = '\tvoid window_receive_event(SDL_Event event);'
@@ -1619,6 +1763,8 @@ extern "C" void lumina_krkr_reset_session_state(void)
 \tg_lumina_krkr_force_quit.store(false);
 \tlumina_krkr_clear_logs();
 \tlumina_krkr_reset_xp3filter();
+\t// Also cover partial initialization paths where shutdown couldn't run.
+\tlumina_krkr_reset_ncbind_classes();
 \tlumina_krkr_reset_script_engine_state();
 \tTVPSetDefaultReadEncoding(TJS_W("UTF-8"));
 \tlumina_krkr_reset_sysinit_state();
@@ -1631,6 +1777,16 @@ extern "C" void lumina_krkr_reset_session_state(void)
 extern "C" void lumina_krkr_set_window_callback(LuminaKrkrWindowCallback cb)
 {
 \tg_lumina_win_cb.store(cb);
+}
+
+extern "C" void lumina_krkr_set_startup_callback(LuminaKrkrStartupCallback cb)
+{
+\tg_lumina_startup_cb.store(cb);
+}
+
+extern "C" void lumina_krkr_report_startup_stage(LuminaKrkrStartupStage stage)
+{
+\tif (auto cb = g_lumina_startup_cb.load()) cb(stage);
 }
 
 extern "C" int lumina_krkr_register_system_font(const char *path_utf8, char *out_first_face, int out_cap)
@@ -1710,10 +1866,13 @@ extern "C" int lumina_krkr_run_session(int argc, char **argv)
 \tint code = 0;
 \ttry
 \t{
+\t\tlumina_krkr_report_startup_stage(LuminaKrkrStartupArguments);
 \t\tkrkrsdl2_pre_init_platform();
 \t\tkrkrsdl2_convert_set_args(argc, argv);
+\t\tlumina_krkr_report_startup_stage(LuminaKrkrStartupPlatform);
 \t\tif (!krkrsdl2_init_platform())
 \t\t{
+\t\t\tlumina_krkr_report_startup_stage(LuminaKrkrStartupEventLoop);
 \t\t\tkrkrsdl2_run_main_loop();
 \t\t}
 \t\telse
@@ -1756,6 +1915,8 @@ cmake -S "${KRKR_SRC}" -B "${WORK_DIR}/build/krkrsdl2" \
   -DCMAKE_OSX_ARCHITECTURES=arm64 \
   -DCMAKE_OSX_DEPLOYMENT_TARGET="${IOS_MIN}" \
   -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_C_FLAGS=-gline-tables-only \
+  -DCMAKE_CXX_FLAGS=-gline-tables-only \
   -DBUILD_SHARED_LIBS=OFF \
   -DOPTION_ENABLE_EXTERNAL_PLUGINS=OFF \
   -DOPTION_ENABLE_CASEINSENSITIVITY=OFF \

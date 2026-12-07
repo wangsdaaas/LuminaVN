@@ -81,6 +81,7 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
+            DEBUG_INFORMATION_FORMAT=dwarf-with-dsym \
             AD_HOC_CODE_SIGNING_ALLOWED=YES
 
       - name: Package Unsigned IPA
@@ -88,12 +89,31 @@ jobs:
           mkdir -p build/Payload
           cp -R build/LuminaVN.xcarchive/Products/Applications/LuminaVN.app build/Payload/
           cd build
-          zip -qry LuminaVN-2.1.1-ios-unsigned.ipa Payload
-          ls -lh LuminaVN-2.1.1-ios-unsigned.ipa
+          zip -qry LuminaVN-2.1.2-ios-unsigned.ipa Payload
+          ls -lh LuminaVN-2.1.2-ios-unsigned.ipa
 
       - name: Upload Unsigned IPA Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: LuminaVN-2.1.1-ios-unsigned-ipa
-          path: build/LuminaVN-2.1.1-ios-unsigned.ipa
+          name: LuminaVN-2.1.2-ios-unsigned-ipa
+          path: build/LuminaVN-2.1.2-ios-unsigned.ipa
+          retention-days: 30
+
+
+      - name: Verify and Package iOS Debug Symbols
+        run: |
+          app="build/LuminaVN.xcarchive/Products/Applications/LuminaVN.app/LuminaVN"
+          dsym="build/LuminaVN.xcarchive/dSYMs/LuminaVN.app.dSYM"
+          app_uuid="$(xcrun dwarfdump --uuid "$app" | awk '{print $2}')"
+          dsym_uuid="$(xcrun dwarfdump --uuid "$dsym" | awk '{print $2}')"
+          test -n "$app_uuid"
+          test "$app_uuid" = "$dsym_uuid"
+          ditto -c -k --keepParent "$dsym" build/LuminaVN-2.1.2-iOS-dSYM.zip
+
+      - name: Upload iOS Debug Symbols
+        uses: actions/upload-artifact@v4
+        with:
+          name: LuminaVN-2.1.2-iOS-dSYM
+          path: build/LuminaVN-2.1.2-iOS-dSYM.zip
+          if-no-files-found: error
           retention-days: 30
