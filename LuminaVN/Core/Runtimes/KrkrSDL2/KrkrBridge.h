@@ -12,6 +12,10 @@ NS_ASSUME_NONNULL_BEGIN
 + (nullable NSString *)interruptedLaunchStageInSaveDir:(NSString *)saveDir
     NS_SWIFT_NAME(interruptedLaunchStage(inSaveDir:));
 
+/// Last native startup log snapshot from an interrupted session, when available.
++ (nullable NSString *)interruptedLaunchLogInSaveDir:(NSString *)saveDir
+    NS_SWIFT_NAME(interruptedLaunchLog(inSaveDir:));
+
 /// Launches a KiriKiri2 / KiriKiriZ / Kirikiroid2 game using native C++ krkrsdl2 + FAudio + SDL2 (Metal).
 /// `entryPath` is the resolved startup directory or .xp3 archive (e.g. 启动游戏.xp3 / data.xp3 / data/).
 /// Must be called on the main thread; schedules execution on NSRunLoop so dispatch_get_main_queue() stays unblocked.

@@ -437,6 +437,7 @@ void lumina_krkr_report_startup_stage(LuminaKrkrStartupStage stage);
 
 void lumina_krkr_reset_session_state(void);
 void lumina_krkr_set_window_callback(LuminaKrkrWindowCallback cb);
+void lumina_krkr_mark_window_ready(void);
 int  lumina_krkr_register_system_font(const char *path_utf8, char *out_first_face, int out_cap);
 void lumina_krkr_set_stretch(int stretched);
 int  lumina_krkr_run_session(int argc, char **argv);
@@ -1541,6 +1542,7 @@ if 'lumina_krkr_run_session' not in txt:
 #include "SDLApplication.h"
 #include "LuminaKrkrHooks.h"
 #include <atomic>
+#include <chrono>
 
 extern void TVPInitializeFont();
 extern void TVPAddSystemFontToFreeType(const std::string& storage, std::vector<tjs_string>* faces);
@@ -1553,10 +1555,23 @@ extern void lumina_krkr_reset_ncbind_classes() noexcept;
 extern void lumina_krkr_reset_xp3filter(void);
 extern void TVPSetDefaultReadEncoding(const ttstr& encoding);
 extern void lumina_krkr_clear_logs(void);
+extern void lumina_krkr_record_error(const char *msg);
 
 static std::atomic<LuminaKrkrWindowCallback> g_lumina_win_cb{nullptr};
 static std::atomic<LuminaKrkrStartupCallback> g_lumina_startup_cb{nullptr};
 static std::atomic<bool> g_lumina_krkr_force_quit{false};
+static std::atomic<bool> g_lumina_krkr_ui_ready{false};
+using LuminaStartupClock = std::chrono::steady_clock;
+static LuminaStartupClock::time_point g_lumina_krkr_window_deadline{};
+static LuminaStartupClock::time_point g_lumina_krkr_next_window_probe{};
+
+static bool lumina_krkr_window_timed_out(LuminaStartupClock::time_point now)
+{
+\treturn !g_lumina_krkr_ui_ready.load()
+\t\t&& g_lumina_krkr_window_deadline != LuminaStartupClock::time_point{}
+\t\t&& now >= g_lumina_krkr_window_deadline;
+}
+
 static std::atomic<bool> g_lumina_krkr_stretch{false};
 static std::atomic<int> g_lumina_krkr_logical_w{1280};
 static std::atomic<int> g_lumina_krkr_logical_h{720};'''
@@ -1733,6 +1748,26 @@ void TVPWindowWindow::ApplyLuminaStretchMode()
 \t\t\t{
 \t\t\t\t::Application->Terminate();
 \t\t\t}
+\t\t\telse if (!::Application->IsTarminate() && !g_lumina_krkr_ui_ready.load()
+\t\t\t\t&& g_lumina_krkr_window_deadline != LuminaStartupClock::time_point{})
+\t\t\t{
+\t\t\t\tconst auto now = LuminaStartupClock::now();
+\t\t\t\tSDL_Window *window = _currentWindowWindow ? _currentWindowWindow->GetSDLWindow() : nullptr;
+\t\t\t\t// UIKit may not have attached the SDL window to a scene during its
+\t\t\t\t// constructor. Give the host another chance on the event loop.
+\t\t\t\tif (window && now >= g_lumina_krkr_next_window_probe)
+\t\t\t\t{
+\t\t\t\t\tg_lumina_krkr_next_window_probe = now + std::chrono::milliseconds(150);
+\t\t\t\t\tif (auto cb = g_lumina_win_cb.load()) cb((void *)window);
+\t\t\t\t}
+\t\t\t\tif (lumina_krkr_window_timed_out(now))
+\t\t\t\t{
+\t\t\t\t\tlumina_krkr_record_error(window
+\t\t\t\t\t\t? "[K12] SDL 已创建游戏窗口，但 12 秒内未能显示 UIKit 窗口。"
+\t\t\t\t\t\t: "[K12] 进入事件循环后 12 秒内未创建 SDL 游戏窗口。");
+\t\t\t\t\tTVPTerminateAsync(1);
+\t\t\t\t}
+\t\t\t}
 \t\t\tif (::Application->IsTarminate())'''
     assert old_pe in txt, "Application->Run()/IsTarminate block not found in SDLApplication.cpp"
     txt = txt.replace(old_pe, new_pe, 1)
@@ -1761,6 +1796,9 @@ void TVPWindowWindow::ApplyLuminaStretchMode()
 extern "C" void lumina_krkr_reset_session_state(void)
 {
 \tg_lumina_krkr_force_quit.store(false);
+\tg_lumina_krkr_ui_ready.store(false);
+\tg_lumina_krkr_window_deadline = {};
+\tg_lumina_krkr_next_window_probe = {};
 \tlumina_krkr_clear_logs();
 \tlumina_krkr_reset_xp3filter();
 \t// Also cover partial initialization paths where shutdown couldn't run.
@@ -1777,6 +1815,11 @@ extern "C" void lumina_krkr_reset_session_state(void)
 extern "C" void lumina_krkr_set_window_callback(LuminaKrkrWindowCallback cb)
 {
 \tg_lumina_win_cb.store(cb);
+}
+
+extern "C" void lumina_krkr_mark_window_ready(void)
+{
+\tg_lumina_krkr_ui_ready.store(true);
 }
 
 extern "C" void lumina_krkr_set_startup_callback(LuminaKrkrStartupCallback cb)
@@ -1872,7 +1915,11 @@ extern "C" int lumina_krkr_run_session(int argc, char **argv)
 \t\tlumina_krkr_report_startup_stage(LuminaKrkrStartupPlatform);
 \t\tif (!krkrsdl2_init_platform())
 \t\t{
-\t\t\tlumina_krkr_report_startup_stage(LuminaKrkrStartupEventLoop);
+\t\t\tif (!::Application->IsTarminate() && !g_lumina_krkr_ui_ready.load())
+\t\t\t{
+\t\t\t\tlumina_krkr_report_startup_stage(LuminaKrkrStartupEventLoop);
+\t\t\t\tg_lumina_krkr_window_deadline = LuminaStartupClock::now() + std::chrono::seconds(12);
+\t\t\t}
 \t\t\tkrkrsdl2_run_main_loop();
 \t\t}
 \t\telse

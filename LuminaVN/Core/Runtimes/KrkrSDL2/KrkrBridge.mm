@@ -33,6 +33,24 @@ static std::atomic<int> gKrkrStretched{0};
 static NSString *gKrkrEntryLabel = @"";
 static NSString *gKrkrFontLabel = @"";
 
+static NSString *luminaKrkrStartupLogPath(NSString *saveDir) {
+    return [saveDir stringByAppendingPathComponent:@".krkr-startup-log"];
+}
+
+static NSString *luminaKrkrRecentLog(void) {
+    char log[4096] = {};
+    lumina_krkr_get_recent_log(log, (int)sizeof(log));
+    return log[0] ? ([NSString stringWithUTF8String:log] ?: @"") : @"";
+}
+
+static void luminaKrkrSnapshotStartupLog(NSString *saveDir) {
+    NSString *log = luminaKrkrRecentLog();
+    if (log.length == 0) return;
+    NSString *snapshot = [NSString stringWithFormat:@"入口：%@\n\n%@", gKrkrEntryLabel, log];
+    [snapshot writeToFile:luminaKrkrStartupLogPath(saveDir) atomically:YES
+                  encoding:NSUTF8StringEncoding error:nil];
+}
+
 // Write only the current stage, not game contents or file paths. No signal
 // handler: if the process terminates, the previous atomic write survives.
 static void luminaKrkrRecordStage(NSString *saveDir, NSString *stage) {
@@ -77,7 +95,14 @@ static void luminaOnKrkrStartupStage(LuminaKrkrStartupStage stage) {
         case LuminaKrkrStartupRenderer: message = @"[K11] 正在创建 SDL 窗口和渲染器"; break;
         case LuminaKrkrStartupEventLoop: message = @"[K12] 已进入游戏事件循环，尚未显示窗口"; break;
     }
-    if (message) luminaKrkrRecordStage(runner.saveDir, message);
+    if (!message) return;
+    // Save the log before advancing the marker, so a restart can still show
+    // native startup output even when the engine never returns to the bridge.
+    if (stage == LuminaKrkrStartupEntryScript || stage == LuminaKrkrStartupVideo ||
+        stage == LuminaKrkrStartupEventLoop) {
+        luminaKrkrSnapshotStartupLog(runner.saveDir);
+    }
+    luminaKrkrRecordStage(runner.saveDir, message);
 }
 
 static void luminaKrkrRefreshMetricsMainThread(void) {
@@ -160,7 +185,12 @@ static void luminaOnKrkrWindowCreated(void *rawSdlWin) {
         runner.didNotifyWindowReady = YES;
         luminaKrkrRecordStage(runner.saveDir, @"SDL 窗口已创建，正在显示游戏界面");
     }
+    // An empty SDL surface can be transparent. Don't show the SwiftUI
+    // startup view through the SDL window while its first frame is pending.
+    uiWin.opaque = YES;
+    uiWin.backgroundColor = UIColor.blackColor;
     [uiWin makeKeyAndVisible];
+    lumina_krkr_mark_window_ready();
     if (firstWindow) {
         if (runner.onWindowReady) {
             runner.onWindowReady(uiWin);
@@ -222,6 +252,7 @@ static NSString *luminaKrkrRegisterAllFonts(NSString *gameRoot, NSArray<NSString
 @implementation LuminaKrkrRunner
 
 - (void)runOnRunLoop {
+    [[NSFileManager defaultManager] removeItemAtPath:luminaKrkrStartupLogPath(self.saveDir) error:nil];
     luminaKrkrRecordStage(self.saveDir, @"正在准备 SDL 和音频");
     NSString *errorMsg = nil;
     UIWindow *previousKeyWindow = nil;
@@ -314,6 +345,8 @@ static NSString *luminaKrkrRegisterAllFonts(NSString *gameRoot, NSArray<NSString
     int exitCode = lumina_krkr_run_session((int)argStorage.size(), argvPtrs.data());
     SDL_iPhoneSetEventPump(SDL_FALSE);
     lumina_krkr_set_startup_callback(nullptr);
+    NSString *startupStage = [NSString stringWithContentsOfFile:luminaKrkrStagePath(self.saveDir)
+                                                       encoding:NSUTF8StringEncoding error:nil];
     luminaKrkrRecordStage(self.saveDir, @"引擎已返回，正在恢复游戏库界面");
 
     lumina_krkr_set_window_callback(nullptr);
@@ -322,26 +355,22 @@ static NSString *luminaKrkrRegisterAllFonts(NSString *gameRoot, NSArray<NSString
     char errBuf[4096];
     errBuf[0] = '\0';
     lumina_krkr_get_last_error(errBuf, (int)sizeof(errBuf));
-    char logBuf[4096];
-    logBuf[0] = '\0';
-    lumina_krkr_get_recent_log(logBuf, (int)sizeof(logBuf));
-    NSString *logStr = logBuf[0] ? ([NSString stringWithUTF8String:logBuf] ?: @"") : @"";
+    NSString *logStr = luminaKrkrRecentLog();
 
-    if (errBuf[0] != '\0') {
-        NSString *detail = [([NSString stringWithUTF8String:errBuf] ?: @"")
-            stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        if (detail.length > 0) {
-            if (logStr.length > 0) {
-                NSString *tailLog = logStr.length > 1800 ? [logStr substringFromIndex:logStr.length - 1800] : logStr;
-                errorMsg = [NSString stringWithFormat:@"KiriKiri2 / Z 运行出错：\n%@\n\n--- 最近日志 ---\n%@", detail, tailLog];
-            } else {
-                errorMsg = [NSString stringWithFormat:@"KiriKiri2 / Z 运行出错：\n%@", detail];
-            }
-        }
+    NSString *detail = errBuf[0] ? ([NSString stringWithUTF8String:errBuf] ?: @"") : @"";
+    detail = [detail stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (detail.length > 0) {
+        errorMsg = [NSString stringWithFormat:@"KiriKiri2 / Z 运行出错：\n%@", detail];
     } else if (exitCode != 0) {
-        errorMsg = logStr.length > 0
-            ? [NSString stringWithFormat:@"KiriKiri2 / Z 异常退出（状态码 %d）：\n%@", exitCode, logStr]
-            : [NSString stringWithFormat:@"KiriKiri2 / Z 异常退出（状态码 %d）。", exitCode];
+        errorMsg = [NSString stringWithFormat:@"KiriKiri2 / Z 异常退出（状态码 %d）。", exitCode];
+    } else if (!self.didNotifyWindowReady) {
+        errorMsg = @"KiriKiri2 / Z 在显示游戏窗口前退出。";
+    }
+    if (errorMsg && !self.didNotifyWindowReady && startupStage.length > 0) {
+        errorMsg = [errorMsg stringByAppendingFormat:@"\n最后的启动阶段：%@", startupStage];
+    }
+    if (errorMsg && logStr.length > 0) {
+        errorMsg = [errorMsg stringByAppendingFormat:@"\n\n--- 最近日志 ---\n%@", logStr];
     }
 
     if (hadPrevCwd) {
@@ -353,6 +382,7 @@ static NSString *luminaKrkrRegisterAllFonts(NSString *gameRoot, NSArray<NSString
     }
 
     [[NSFileManager defaultManager] removeItemAtPath:luminaKrkrStagePath(self.saveDir) error:nil];
+    [[NSFileManager defaultManager] removeItemAtPath:luminaKrkrStartupLogPath(self.saveDir) error:nil];
     void (^done)(NSString * _Nullable) = self.completion;
     gActiveKrkrRunner = nil;
     gKrkrRunning.store(false);
@@ -374,6 +404,12 @@ static NSString *luminaKrkrRegisterAllFonts(NSString *gameRoot, NSArray<NSString
                                                 encoding:NSUTF8StringEncoding
                                                    error:nil];
     return stage.length > 0 ? stage : nil;
+}
+
++ (nullable NSString *)interruptedLaunchLogInSaveDir:(NSString *)saveDir {
+    NSString *log = [NSString stringWithContentsOfFile:luminaKrkrStartupLogPath(saveDir)
+                                              encoding:NSUTF8StringEncoding error:nil];
+    return log.length > 0 ? log : nil;
 }
 
 + (void)launchGameAtPath:(NSString *)gameRoot
@@ -545,6 +581,10 @@ static NSString *luminaKrkrRegisterAllFonts(NSString *gameRoot, NSArray<NSString
 }
 
 + (nullable NSString *)interruptedLaunchStageInSaveDir:(NSString *)saveDir {
+    return nil;
+}
+
++ (nullable NSString *)interruptedLaunchLogInSaveDir:(NSString *)saveDir {
     return nil;
 }
 

@@ -564,7 +564,9 @@ private struct KrkrSDL2PlayerScreen: View {
     @State private var sessionStart = Date()
     @State private var errorMessage: String?
     @State private var didCheckPreviousSession = false
+    @State private var isWindowReady = false
     @State private var interruptedStage: String?
+    @State private var interruptedLog: String?
     @State private var pendingLaunch: DispatchWorkItem?
 
     private var saveDir: URL {
@@ -579,11 +581,20 @@ private struct KrkrSDL2PlayerScreen: View {
                 VStack(spacing: 14) {
                     Text("上次 KiriKiri 会话未正常结束")
                         .font(.headline)
-                    Text("最后记录：\(stage)")
-                        .font(.footnote)
-                        .textSelection(.enabled)
+                    ScrollView {
+                        Text(interruptedLog.map { "最后记录：\(stage)\n\n--- 启动日志 ---\n\($0)" }
+                             ?? "最后记录：\(stage)")
+                            .font(.footnote)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(maxWidth: 520, maxHeight: 170)
                     HStack(spacing: 12) {
-                        Button("复制阶段") { UIPasteboard.general.string = stage }
+                        Button(interruptedLog == nil ? "复制阶段" : "复制诊断") {
+                            UIPasteboard.general.string = interruptedLog.map {
+                                "\(stage)\n\n--- 启动日志 ---\n\($0)"
+                            } ?? stage
+                        }
                         Button("返回游戏库") { finishAndExit() }
                         Button("重试") { scheduleLaunch() }
                             .buttonStyle(.borderedProminent)
@@ -622,7 +633,7 @@ private struct KrkrSDL2PlayerScreen: View {
                 }
                 .padding(22)
                 .background(LuminaTheme.surface, in: RoundedRectangle(cornerRadius: 18))
-            } else {
+            } else if !isWindowReady {
                 VStack(spacing: 12) {
                     ProgressView()
                         .tint(LuminaTheme.accent)
@@ -638,6 +649,7 @@ private struct KrkrSDL2PlayerScreen: View {
             didCheckPreviousSession = true
             if let stage = LuminaKrkrBridge.interruptedLaunchStage(inSaveDir: saveDir.path) {
                 interruptedStage = stage
+                interruptedLog = LuminaKrkrBridge.interruptedLaunchLog(inSaveDir: saveDir.path)
             } else {
                 scheduleLaunch()
             }
@@ -654,6 +666,8 @@ private struct KrkrSDL2PlayerScreen: View {
     private func scheduleLaunch() {
         pendingLaunch?.cancel()
         interruptedStage = nil
+        interruptedLog = nil
+        isWindowReady = false
         sessionStart = Date()
         UIApplication.shared.isIdleTimerDisabled = store.settings.keepScreenAwake
         AppDelegate.applyOrientation(store.settings.playerOrientation)
@@ -687,6 +701,7 @@ private struct KrkrSDL2PlayerScreen: View {
             encoding: game.encoding.rawValue,
             stretchFullscreen: stretch,
             onWindowReady: { sdlWindow in
+                isWindowReady = true
                 VirtualMouseOverlayManager.shared.attach(
                     to: sdlWindow,
                     engine: .krkrSDL2,
